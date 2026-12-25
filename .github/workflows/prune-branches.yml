@@ -1,0 +1,48 @@
+name: prune-branches
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete verified merged branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          branches=(
+          "claude/ciphra-db-design-93j3pb|e302f66e0954a759a52201587e0c92d0b9b7c5b5"
+          "claude/remote-read-timeout|8c44682e28441fa0be0895a2af529f5150b8bfeb"
+          "claude/socks5-chain|4dbaf925c0804cd7e51383334e4efa7633178567"
+          "claude/socks5-proxy|d361aaafcd5d1e00cdcbe296c6fb1eb406d7a29b"
+          "cursor/ci-workflow-permissions-9712|d81dffefb6e6e213afd75d0378cb4eb7516f4d5c"
+          "cursor/ciphra-hardening-ac80|6eeb86eb20c81d997feb5902bbd4c562171d7800"
+          "cursor/ciphra-sse-ore-pgwire-279a|f0adf6ed4c2a81b6b23dc145f0a9f03f163ff84b"
+          )
+          fail=0
+          for entry in "${branches[@]}"; do
+            b="${entry%%|*}"
+            expected="${entry##*|}"
+            if [ "$b" = "main" ]; then continue; fi
+            current="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${b}" --jq .object.sha 2>/dev/null || true)"
+            if [ -z "$current" ]; then
+              echo "MISSING $b"
+              continue
+            fi
+            if [ "$current" != "$expected" ]; then
+              echo "SKIP $b tip moved: $current != $expected"
+              continue
+            fi
+            if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${b}"; then
+              echo "DELETED $b"
+            else
+              echo "FAILED $b"
+              fail=1
+            fi
+          done
+          exit "$fail"
