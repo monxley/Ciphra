@@ -34,7 +34,8 @@ cargo build --release -p ciphra-ffi
 ```
 
 Drivers look for the library via `CIPHRA_LIB`, then `target/release`,
-then `target/debug`, then the system loader path.
+then `target/debug`. They do not fall back to a bare library name on
+the system loader path.
 
 ## Python (`ctypes`)
 

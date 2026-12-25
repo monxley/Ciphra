@@ -469,6 +469,32 @@ mod tests {
     }
 
     #[test]
+    fn expression_deeper_than_limit_is_rejected() {
+        let mut sql = String::from("SELECT * FROM t WHERE ");
+        for _ in 0..70 {
+            sql.push_str("NOT ");
+        }
+        sql.push_str("a = 1");
+        let err = parse_statements(&sql).expect_err("deep expression must fail");
+        assert!(
+            err.0.contains("nested deeper"),
+            "unexpected error: {}",
+            err.0
+        );
+
+        let mut sql = String::from("SELECT * FROM t WHERE ");
+        sql.push_str(&"(".repeat(70));
+        sql.push_str("a = 1");
+        sql.push_str(&")".repeat(70));
+        let err = parse_statements(&sql).expect_err("deep parentheses must fail");
+        assert!(
+            err.0.contains("nested deeper"),
+            "unexpected error: {}",
+            err.0
+        );
+    }
+
+    #[test]
     fn parentheses_override_precedence() {
         let stmt = one("SELECT * FROM t WHERE (a = 1 OR b = 2) AND c = 3");
         let Statement::Select {

@@ -81,6 +81,7 @@ pub unsafe extern "C" fn ciphra_open_remote(
     addr: *const c_char,
     passphrase: *const c_char,
     server_key_hex: *const c_char,
+    access_token: *const c_char,
     out_err: *mut *mut c_char,
 ) -> *mut CiphraDb {
     clear_err(out_err);
@@ -93,7 +94,19 @@ pub unsafe extern "C" fn ciphra_open_remote(
             let hex = to_str(server_key_hex, "server_key_hex")?;
             Some(parse_key(hex)?)
         };
-        Engine::open_remote(addr, pass, pinned).map_err(|e| e.to_string())
+        let token = if access_token.is_null() {
+            None
+        } else {
+            Some(to_str(access_token, "access_token")?.as_bytes())
+        };
+        Engine::open_remote_with_kdf(
+            addr,
+            pass,
+            pinned,
+            token,
+            ciphra_engine::KdfParams::recommended(),
+        )
+        .map_err(|e| e.to_string())
     }));
     finish_open(result, out_err)
 }

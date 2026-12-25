@@ -6,10 +6,18 @@ use crate::{
     Literal, OrderBy, ParseError, Projection, SelectItem, Statement,
 };
 
+/// Maximum nesting of `NOT` and parentheses in one expression.
+/// Deeper input is rejected so a hostile statement cannot exhaust the stack.
+pub const MAX_EXPR_DEPTH: u32 = 64;
+
 /// Parse zero or more `;`-separated statements.
 pub fn parse_statements(input: &str) -> Result<Vec<Statement>, ParseError> {
     let tokens = tokenize(input)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let mut statements = Vec::new();
     loop {
         while parser.eat(&Token::Semi) {}
@@ -26,6 +34,7 @@ pub fn parse_statements(input: &str) -> Result<Vec<Statement>, ParseError> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: u32,
 }
 
 impl Parser {
@@ -482,9 +491,22 @@ impl Parser {
         Ok(left)
     }
 
+    fn enter_expr(&mut self) -> Result<(), ParseError> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Err(ParseError(format!(
+                "expression nested deeper than {MAX_EXPR_DEPTH}"
+            )));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
     fn not_expr(&mut self) -> Result<Expr, ParseError> {
         if self.eat_keyword("not") {
-            Ok(Expr::Not(Box::new(self.not_expr()?)))
+            self.enter_expr()?;
+            let inner = self.not_expr();
+            self.depth -= 1;
+            Ok(Expr::Not(Box::new(inner?)))
         } else {
             self.primary_expr()
         }
@@ -492,7 +514,10 @@ impl Parser {
 
     fn primary_expr(&mut self) -> Result<Expr, ParseError> {
         if self.eat(&Token::LParen) {
-            let inner = self.expr()?;
+            self.enter_expr()?;
+            let inner = self.expr();
+            self.depth -= 1;
+            let inner = inner?;
             self.expect(&Token::RParen)?;
             return Ok(inner);
         }

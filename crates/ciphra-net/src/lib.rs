@@ -38,6 +38,11 @@ const OP_DELETE: u8 = 6;
 /// Turn this connection into a replication follower: the server replies
 /// with a snapshot record and then streams every subsequent commit.
 const OP_SUBSCRIBE: u8 = 7;
+/// Present the access token. Required before any other opcode when the
+/// server was started with a token.
+const OP_AUTH: u8 = 8;
+/// Return the current storage epoch.
+const OP_EPOCH: u8 = 9;
 
 /// Replication record kinds, streamed to a subscriber over the sealed
 /// channel. A snapshot is sent once, first; batches follow, in order.
@@ -51,7 +56,10 @@ const STATUS_OK: u8 = 0;
 const STATUS_ERR: u8 = 1;
 
 /// A frame is capped to keep a misbehaving peer from ballooning memory.
-const MAX_FRAME: u32 = 256 * 1024 * 1024;
+const MAX_FRAME: u32 = 64 * 1024 * 1024;
+const MAX_CONNECTIONS: usize = 64;
+const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const SUBSCRIBER_QUEUE: usize = 256;
 
 // ---------------------------------------------------------------- server
 
@@ -66,13 +74,23 @@ pub struct SharedStorage(Arc<Mutex<ServerState>>);
 impl SharedStorage {
     /// A writable leader store.
     pub fn new(storage: Storage) -> Self {
-        Self(Arc::new(Mutex::new(ServerState::new(storage, false))))
+        Self::with_token(storage, false, None)
     }
 
     /// A read-only replica store: network `PUT`/`DELETE`/`COMMIT` are
     /// refused, so its only writer is the replication stream.
     pub fn read_only(storage: Storage) -> Self {
-        Self(Arc::new(Mutex::new(ServerState::new(storage, true))))
+        Self::with_token(storage, true, None)
+    }
+
+    /// Like [`SharedStorage::new`] or [`SharedStorage::read_only`], with
+    /// an optional access token checked after the handshake.
+    pub fn with_token(storage: Storage, read_only: bool, access_token: Option<Vec<u8>>) -> Self {
+        Self(Arc::new(Mutex::new(ServerState::new(
+            storage,
+            read_only,
+            access_token,
+        ))))
     }
 }
 
@@ -81,18 +99,26 @@ struct ServerState {
     read_only: bool,
     /// Monotonic commit counter; mirrors the leader's on a follower.
     seq: u64,
-    /// Live replication followers. A closed channel is dropped on the
-    /// next broadcast.
-    subscribers: Vec<std::sync::mpsc::Sender<Vec<u8>>>,
+    /// Live replication followers. A closed or full channel is dropped
+    /// on the next broadcast.
+    subscribers: Vec<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    /// Incremented after every successful mutation. Clients send the
+    /// epoch they observed; a stale epoch is rejected.
+    epoch: u64,
+    /// When set, every connection must present this token after the
+    /// handshake and before any storage opcode.
+    access_token: Option<Vec<u8>>,
 }
 
 impl ServerState {
-    fn new(storage: Storage, read_only: bool) -> Self {
+    fn new(storage: Storage, read_only: bool, access_token: Option<Vec<u8>>) -> Self {
         ServerState {
             storage,
             read_only,
             seq: 0,
             subscribers: Vec::new(),
+            epoch: 0,
+            access_token,
         }
     }
 
@@ -114,11 +140,18 @@ pub fn serve(
     shared: SharedStorage,
     server_secret: [u8; 32],
 ) -> std::io::Result<()> {
+    let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     loop {
         let (stream, _) = listener.accept()?;
+        if live.load(std::sync::atomic::Ordering::Relaxed) >= MAX_CONNECTIONS {
+            continue;
+        }
+        live.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let shared = shared.clone();
+        let live = live.clone();
         std::thread::spawn(move || {
             let _ = handle_connection(stream, shared, server_secret);
+            live.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         });
     }
 }
@@ -182,6 +215,8 @@ fn handle_connection(
     server_secret: [u8; 32],
 ) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let identity = ServerIdentity::from_secret(server_secret);
 
     // Handshake: read the client hello, answer with (static pub || our
@@ -189,17 +224,39 @@ fn handle_connection(
     let client_hello_bytes = read_frame(&mut stream)?;
     let client_hello = ClientHello::from_bytes(&client_hello_bytes)
         .ok_or_else(|| std::io::Error::other("bad client hello"))?;
-    let (server_hello, secret) = server_respond(&identity, &client_hello);
+    let (server_hello, secret) = server_respond(&identity, &client_hello)
+        .ok_or_else(|| std::io::Error::other("handshake rejected"))?;
     let mut reply = identity.public.to_vec();
     reply.extend_from_slice(&server_hello.to_bytes());
     write_frame(&mut stream, &reply)?;
 
     let mut channel = Channel::new(secret, false);
+    let token_required = shared
+        .0
+        .lock()
+        .map_err(|_| std::io::Error::other("storage poisoned"))?
+        .access_token
+        .is_some();
+    let mut authed = !token_required;
     loop {
         let request = match channel.recv(&mut stream) {
             Ok(frame) => frame,
             Err(_) => return Ok(()), // peer went away or auth failed
         };
+        if !authed {
+            let ok = request.first() == Some(&OP_AUTH) && token_matches(&shared.0, &request[1..]);
+            let response = if ok {
+                authed = true;
+                vec![STATUS_OK]
+            } else {
+                vec![STATUS_ERR]
+            };
+            channel.send(&mut stream, &response)?;
+            if !ok {
+                return Ok(());
+            }
+            continue;
+        }
         // A subscription hijacks the connection into a one-way push loop
         // and never returns to request/response, so handle it here.
         if request.first() == Some(&OP_SUBSCRIBE) {
@@ -241,7 +298,7 @@ fn stream_to_subscriber(
             .map(|(k, v)| (k.to_vec(), v.to_vec()))
             .collect();
         let snapshot = record(REC_SNAPSHOT, st.seq, &encode_owned_pairs(&pairs));
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(SUBSCRIBER_QUEUE);
         st.subscribers.push(tx);
         (rx, snapshot)
     };
@@ -254,69 +311,124 @@ fn stream_to_subscriber(
     Ok(())
 }
 
+fn token_matches(state: &Mutex<ServerState>, presented: &[u8]) -> bool {
+    let Ok(st) = state.lock() else {
+        return false;
+    };
+    match &st.access_token {
+        Some(expected) => tokens_equal(expected, presented),
+        None => presented.is_empty(),
+    }
+}
+
+fn tokens_equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn take_epoch(body: &[u8]) -> Result<(u64, &[u8]), String> {
+    if body.len() < 8 {
+        return Err("truncated epoch".into());
+    }
+    let epoch = u64::from_le_bytes(body[..8].try_into().unwrap());
+    Ok((epoch, &body[8..]))
+}
+
+fn with_epoch(epoch: u64, mut body: Vec<u8>) -> Vec<u8> {
+    let mut out = epoch.to_le_bytes().to_vec();
+    out.append(&mut body);
+    out
+}
+
 fn handle_request(request: &[u8], state: &Mutex<ServerState>) -> Result<Vec<u8>, String> {
     let (&op, body) = request.split_first().ok_or("empty request")?;
     let mut st = state.lock().map_err(|_| "storage poisoned")?;
     match op {
+        OP_EPOCH => {
+            expect_empty(body)?;
+            Ok(st.epoch.to_le_bytes().to_vec())
+        }
         OP_GET => {
             let (key, rest) = take_bytes(body)?;
             expect_empty(rest)?;
+            let mut out = st.epoch.to_le_bytes().to_vec();
             match st.storage.get(key) {
-                None => Ok(vec![0]),
+                None => out.push(0),
                 Some(value) => {
-                    let mut out = vec![1];
+                    out.push(1);
                     put_bytes(&mut out, value);
-                    Ok(out)
                 }
             }
+            Ok(out)
         }
         OP_SCAN => {
             let (prefix, rest) = take_bytes(body)?;
             expect_empty(rest)?;
             let pairs: Vec<(&[u8], &[u8])> = st.storage.scan_prefix(prefix).collect();
-            Ok(encode_pairs(&pairs))
+            Ok(with_epoch(st.epoch, encode_pairs(&pairs)))
         }
         OP_DUMP => {
             expect_empty(body)?;
             let pairs: Vec<(&[u8], &[u8])> = st.storage.scan_prefix(b"").collect();
-            Ok(encode_pairs(&pairs))
+            Ok(with_epoch(st.epoch, encode_pairs(&pairs)))
         }
         OP_PUT => {
-            let (key, rest) = take_bytes(body)?;
+            let (expected, rest) = take_epoch(body)?;
+            let (key, rest) = take_bytes(rest)?;
             let (value, rest) = take_bytes(rest)?;
             expect_empty(rest)?;
             if st.read_only {
                 return Err("server is a read-only replica".into());
             }
+            if expected != st.epoch {
+                return Err("conflict: storage generation changed".into());
+            }
             st.storage.put(key, value).map_err(|e| e.to_string())?;
             let mut batch = Batch::new();
             batch.put(key, value);
             let entries = encode_batch(&batch);
+            st.epoch = st.epoch.saturating_add(1);
             st.replicate(entries);
-            Ok(Vec::new())
+            Ok(st.epoch.to_le_bytes().to_vec())
         }
         OP_DELETE => {
-            let (key, rest) = take_bytes(body)?;
+            let (expected, rest) = take_epoch(body)?;
+            let (key, rest) = take_bytes(rest)?;
             expect_empty(rest)?;
             if st.read_only {
                 return Err("server is a read-only replica".into());
+            }
+            if expected != st.epoch {
+                return Err("conflict: storage generation changed".into());
             }
             st.storage.delete(key).map_err(|e| e.to_string())?;
             let mut batch = Batch::new();
             batch.delete(key);
             let entries = encode_batch(&batch);
+            st.epoch = st.epoch.saturating_add(1);
             st.replicate(entries);
-            Ok(Vec::new())
+            Ok(st.epoch.to_le_bytes().to_vec())
         }
         OP_COMMIT => {
             if st.read_only {
                 return Err("server is a read-only replica".into());
             }
-            let batch = decode_batch(body)?;
+            let (expected, rest) = take_epoch(body)?;
+            if expected != st.epoch {
+                return Err("conflict: storage generation changed".into());
+            }
+            let batch = decode_batch(rest)?;
             let entries = encode_batch(&batch);
             st.storage.commit(batch).map_err(|e| e.to_string())?;
+            st.epoch = st.epoch.saturating_add(1);
             st.replicate(entries);
-            Ok(Vec::new())
+            Ok(st.epoch.to_le_bytes().to_vec())
         }
         _ => Err(format!("unknown opcode {op}")),
     }
@@ -335,12 +447,16 @@ fn handle_request(request: &[u8], state: &Mutex<ServerState>) -> Result<Vec<u8>,
 pub fn follow(
     addr: impl ToSocketAddrs,
     pinned: Option<[u8; 32]>,
+    access_token: Option<&[u8]>,
     shared: SharedStorage,
     mut on_event: impl FnMut(FollowEvent),
 ) -> std::io::Result<()> {
     let mut stream = socks5::dial(addr)?;
     stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let (mut channel, server_public, authenticated) = client_handshake(&mut stream, pinned)?;
+    client_auth(&mut stream, &mut channel, access_token)?;
     on_event(FollowEvent::Connected {
         server_public,
         authenticated,
@@ -502,8 +618,27 @@ fn client_handshake(
     };
     let server_hello = ServerHello::from_bytes(&reply[32..])
         .ok_or_else(|| std::io::Error::other("bad server hello"))?;
-    let shared = client_finish(&state, &server_hello, &server_public);
+    let shared = client_finish(&state, &server_hello, &server_public)
+        .ok_or_else(|| std::io::Error::other("handshake rejected"))?;
     Ok((Channel::new(shared, true), server_public, authenticated))
+}
+
+fn client_auth(
+    stream: &mut TcpStream,
+    channel: &mut Channel,
+    access_token: Option<&[u8]>,
+) -> std::io::Result<()> {
+    let Some(token) = access_token else {
+        return Ok(());
+    };
+    let mut request = vec![OP_AUTH];
+    request.extend_from_slice(token);
+    channel.send(stream, &request)?;
+    let response = channel.recv(stream)?;
+    if response.first() != Some(&STATUS_OK) {
+        return Err(std::io::Error::other("server rejected the access token"));
+    }
+    Ok(())
 }
 
 /// A connection to a Ciphra storage server. Interior mutability lets
@@ -511,6 +646,7 @@ fn client_handshake(
 pub struct RemoteStorage {
     stream: RefCell<TcpStream>,
     channel: RefCell<Channel>,
+    epoch: RefCell<u64>,
     /// The server's static public key, learned during the handshake.
     pub server_public: [u8; 32],
     /// Whether the server's static key was authenticated against a pin.
@@ -522,31 +658,55 @@ impl RemoteStorage {
     /// server's static key must match it (authenticated); if `None`, the
     /// server's key is trusted on first use — encrypted and
     /// post-quantum, but open to a man-in-the-middle.
-    pub fn connect(addr: impl ToSocketAddrs, pinned: Option<[u8; 32]>) -> std::io::Result<Self> {
+    pub fn connect(
+        addr: impl ToSocketAddrs,
+        pinned: Option<[u8; 32]>,
+        access_token: Option<&[u8]>,
+    ) -> std::io::Result<Self> {
         let mut stream = socks5::dial(addr)?;
         stream.set_nodelay(true)?;
-        // Bound every read/write. Without this a half-open connection — the
-        // mobile-NAT case, where the peer's mapping is dropped with no RST — makes
-        // a blocking read wait forever, silently wedging a client that polls this
-        // connection (e.g. a messenger's mailbox reader). A timeout turns the wedge
-        // into a recoverable error the caller can reconnect on.
-        let t = Some(std::time::Duration::from_secs(20));
-        stream.set_read_timeout(t)?;
-        stream.set_write_timeout(t)?;
-        let (channel, server_public, authenticated) = client_handshake(&mut stream, pinned)?;
-        Ok(RemoteStorage {
+        // Bound every read/write. Without this a half-open connection can
+        // block forever; a timeout turns that into a recoverable error.
+        stream.set_read_timeout(Some(IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        let (mut channel, server_public, authenticated) = client_handshake(&mut stream, pinned)?;
+        client_auth(&mut stream, &mut channel, access_token)?;
+        let remote = RemoteStorage {
             stream: RefCell::new(stream),
             channel: RefCell::new(channel),
+            epoch: RefCell::new(0),
             server_public,
             authenticated,
-        })
+        };
+        remote
+            .refresh_epoch()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(remote)
+    }
+
+    fn refresh_epoch(&self) -> Result<(), StorageError> {
+        let response = self.roundtrip(&[OP_EPOCH])?;
+        if response.len() != 8 {
+            return Err(protocol_error("short epoch response"));
+        }
+        *self.epoch.borrow_mut() = u64::from_le_bytes(response[..8].try_into().unwrap());
+        Ok(())
+    }
+
+    fn note_epoch<'a>(&self, response: &'a [u8]) -> Result<&'a [u8], StorageError> {
+        if response.len() < 8 {
+            return Err(protocol_error("short epoch prefix"));
+        }
+        *self.epoch.borrow_mut() = u64::from_le_bytes(response[..8].try_into().unwrap());
+        Ok(&response[8..])
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
         let mut request = vec![OP_GET];
         put_bytes(&mut request, key);
         let response = self.roundtrip(&request)?;
-        let (&present, rest) = response
+        let body = self.note_epoch(&response)?;
+        let (&present, rest) = body
             .split_first()
             .ok_or_else(|| protocol_error("short GET response"))?;
         if present == 0 {
@@ -560,37 +720,45 @@ impl RemoteStorage {
     pub fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Pair>, StorageError> {
         let mut request = vec![OP_SCAN];
         put_bytes(&mut request, prefix);
-        decode_pairs(&self.roundtrip(&request)?)
+        let response = self.roundtrip(&request)?;
+        decode_pairs(self.note_epoch(&response)?)
     }
 
     pub fn dump(&self) -> Result<Vec<Pair>, StorageError> {
-        decode_pairs(&self.roundtrip(&[OP_DUMP])?)
+        let response = self.roundtrip(&[OP_DUMP])?;
+        decode_pairs(self.note_epoch(&response)?)
     }
 
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
         let mut request = vec![OP_PUT];
+        request.extend_from_slice(&self.epoch.borrow().to_le_bytes());
         put_bytes(&mut request, key);
         put_bytes(&mut request, value);
-        self.roundtrip(&request)?;
+        let response = self.roundtrip(&request)?;
+        self.note_epoch(&response)?;
         Ok(())
     }
 
     pub fn delete(&self, key: &[u8]) -> Result<(), StorageError> {
         let mut request = vec![OP_DELETE];
+        request.extend_from_slice(&self.epoch.borrow().to_le_bytes());
         put_bytes(&mut request, key);
-        self.roundtrip(&request)?;
+        let response = self.roundtrip(&request)?;
+        self.note_epoch(&response)?;
         Ok(())
     }
 
     pub fn commit(&self, batch: &Batch) -> Result<(), StorageError> {
         let mut request = vec![OP_COMMIT];
+        request.extend_from_slice(&self.epoch.borrow().to_le_bytes());
         request.extend_from_slice(&(batch.len() as u32).to_le_bytes());
         for (is_delete, key, value) in batch.entries() {
             request.push(u8::from(is_delete));
             put_bytes(&mut request, key);
             put_bytes(&mut request, value);
         }
-        self.roundtrip(&request)?;
+        let response = self.roundtrip(&request)?;
+        self.note_epoch(&response)?;
         Ok(())
     }
 
@@ -742,7 +910,7 @@ mod tests {
     #[test]
     fn remote_roundtrip() {
         let (addr, server_public, _dir) = spawn_server();
-        let client = RemoteStorage::connect(addr, Some(server_public)).unwrap();
+        let client = RemoteStorage::connect(addr, Some(server_public), None).unwrap();
         assert!(client.authenticated);
 
         assert_eq!(client.get(b"missing").unwrap(), None);
@@ -762,7 +930,7 @@ mod tests {
         assert_eq!(client.scan_prefix(b"").unwrap().len(), 1);
 
         // Two clients see the same state.
-        let second = RemoteStorage::connect(addr, Some(server_public)).unwrap();
+        let second = RemoteStorage::connect(addr, Some(server_public), None).unwrap();
         assert_eq!(second.get(b"c").unwrap(), Some(b"3".to_vec()));
     }
 
@@ -770,7 +938,7 @@ mod tests {
     fn pinning_a_wrong_key_is_refused() {
         let (addr, _real, _dir) = spawn_server();
         let wrong = ServerIdentity::generate().public;
-        let err = RemoteStorage::connect(addr, Some(wrong))
+        let err = RemoteStorage::connect(addr, Some(wrong), None)
             .err()
             .expect("mismatched pin must be refused");
         assert!(err.to_string().contains("pinned"));
@@ -779,7 +947,7 @@ mod tests {
     #[test]
     fn trust_on_first_use_is_unauthenticated_but_works() {
         let (addr, _real, _dir) = spawn_server();
-        let client = RemoteStorage::connect(addr, None).unwrap();
+        let client = RemoteStorage::connect(addr, None, None).unwrap();
         assert!(!client.authenticated);
         client.put(b"k", b"v").unwrap();
         assert_eq!(client.get(b"k").unwrap(), Some(b"v".to_vec()));
@@ -803,7 +971,7 @@ mod tests {
         let follower = SharedStorage::read_only(Storage::open(follower_dir.path()).unwrap());
         let follow_handle = follower.clone();
         std::thread::spawn(move || {
-            let _ = follow(addr, Some(public), follow_handle, |_| {});
+            let _ = follow(addr, Some(public), None, follow_handle, |_| {});
         });
 
         // Snapshot lands.
@@ -811,7 +979,7 @@ mod tests {
         wait_until(move || f.0.lock().unwrap().storage.get(b"a") == Some(b"1".to_vec()).as_deref());
 
         // Live commits: a batch (add b, drop a) and a single put.
-        let client = RemoteStorage::connect(addr, Some(public)).unwrap();
+        let client = RemoteStorage::connect(addr, Some(public), None).unwrap();
         let mut batch = Batch::new();
         batch.put(b"b", b"2");
         batch.delete(b"a");
@@ -831,11 +999,46 @@ mod tests {
     }
 
     #[test]
+    fn access_token_is_required_when_configured() {
+        let dir = ciphra_testutil::tempdir();
+        let shared = SharedStorage::with_token(
+            Storage::open(dir.path()).unwrap(),
+            false,
+            Some(b"s3cret".to_vec()),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let identity = ServerIdentity::generate();
+        let public = identity.public;
+        let secret = identity.secret_bytes();
+        std::thread::spawn(move || {
+            let _ = serve(listener, shared, secret);
+        });
+        let denied = RemoteStorage::connect(addr, Some(public), None);
+        assert!(denied.is_err(), "missing token must be refused");
+        let client = RemoteStorage::connect(addr, Some(public), Some(b"s3cret")).unwrap();
+        client.put(b"k", b"v").unwrap();
+        assert_eq!(client.get(b"k").unwrap(), Some(b"v".to_vec()));
+    }
+
+    #[test]
+    fn stale_epoch_commit_is_rejected() {
+        let (addr, public, _dir) = spawn_server();
+        let first = RemoteStorage::connect(addr, Some(public), None).unwrap();
+        let second = RemoteStorage::connect(addr, Some(public), None).unwrap();
+        first.put(b"a", b"1").unwrap();
+        let err = second
+            .put(b"b", b"2")
+            .expect_err("stale epoch must conflict");
+        assert!(err.to_string().contains("conflict"), "got {err}");
+    }
+
+    #[test]
     fn read_only_replica_refuses_writes() {
         let dir = ciphra_testutil::tempdir();
         let replica = SharedStorage::read_only(Storage::open(dir.path()).unwrap());
         let (addr, public) = spawn_on(replica);
-        let client = RemoteStorage::connect(addr, Some(public)).unwrap();
+        let client = RemoteStorage::connect(addr, Some(public), None).unwrap();
         let err = client.put(b"k", b"v").expect_err("write must be refused");
         assert!(err.to_string().contains("read-only"));
     }

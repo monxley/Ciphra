@@ -19,6 +19,8 @@ use std::sync::OnceLock;
 /// Name of the write-ahead log inside a data directory. Public so the
 /// engine can swap complete databases atomically (key rotation).
 pub const WAL_FILE: &str = "ciphra.wal";
+/// Exclusive lock file held for the lifetime of an open [`Storage`].
+pub const LOCK_FILE: &str = "ciphra.lock";
 const OP_PUT: u8 = 1;
 const OP_DELETE: u8 = 2;
 /// A group of puts/deletes inside one checksummed record: committed with
@@ -31,6 +33,8 @@ const OP_BATCH: u8 = 3;
 pub enum StorageError {
     Io(io::Error),
     Corrupt(String),
+    /// Another process already holds the data-directory lock.
+    Locked(String),
 }
 
 impl std::fmt::Display for StorageError {
@@ -38,6 +42,7 @@ impl std::fmt::Display for StorageError {
         match self {
             StorageError::Io(e) => write!(f, "storage io error: {e}"),
             StorageError::Corrupt(msg) => write!(f, "storage corruption: {msg}"),
+            StorageError::Locked(msg) => write!(f, "storage locked: {msg}"),
         }
     }
 }
@@ -57,6 +62,8 @@ pub struct Storage {
     map: BTreeMap<Vec<u8>, Vec<u8>>,
     wal: File,
     wal_path: PathBuf,
+    /// Held open so the advisory lock lasts as long as this store.
+    _lock: File,
 }
 
 impl Storage {
@@ -67,12 +74,15 @@ impl Storage {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
         fs::create_dir_all(dir)?;
+        restrict_dir(dir)?;
+        let lock = lock_directory(dir)?;
         let wal_path = dir.join(WAL_FILE);
         let mut wal = OpenOptions::new()
             .read(true)
             .append(true)
             .create(true)
             .open(&wal_path)?;
+        restrict_file(&wal_path)?;
 
         let mut buf = Vec::new();
         wal.seek(SeekFrom::Start(0))?;
@@ -104,7 +114,12 @@ impl Storage {
         }
         wal.seek(SeekFrom::End(0))?;
 
-        Ok(Storage { map, wal, wal_path })
+        Ok(Storage {
+            map,
+            wal,
+            wal_path,
+            _lock: lock,
+        })
     }
 
     /// Insert or replace `key` with `value`. Durable once this returns.
@@ -180,7 +195,9 @@ impl Storage {
     /// Write `pairs` as a fresh, compacted WAL at `path`: a complete,
     /// self-contained database file.
     pub fn write_snapshot(path: impl AsRef<Path>, pairs: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
-        let mut out = File::create(path.as_ref())?;
+        let path = path.as_ref();
+        let mut out = File::create(path)?;
+        restrict_file(path)?;
         for (key, value) in pairs {
             out.write_all(&encode_record(OP_PUT, key, value))?;
         }
@@ -191,7 +208,9 @@ impl Storage {
     /// Write the live state as a fresh, compacted WAL at `path`.
     /// The result is a complete, self-contained database file.
     pub fn snapshot_to(&self, path: impl AsRef<Path>) -> Result<()> {
-        let mut out = File::create(path.as_ref())?;
+        let path = path.as_ref();
+        let mut out = File::create(path)?;
+        restrict_file(path)?;
         for (key, value) in &self.map {
             out.write_all(&encode_record(OP_PUT, key, value))?;
         }
@@ -203,12 +222,14 @@ impl Storage {
     pub fn compact(&mut self) -> Result<()> {
         let tmp_path = self.wal_path.with_extension("wal.tmp");
         let mut tmp = File::create(&tmp_path)?;
+        restrict_file(&tmp_path)?;
         for (key, value) in &self.map {
             tmp.write_all(&encode_record(OP_PUT, key, value))?;
         }
         tmp.sync_all()?;
         drop(tmp);
         fs::rename(&tmp_path, &self.wal_path)?;
+        restrict_file(&self.wal_path)?;
         self.wal = OpenOptions::new()
             .read(true)
             .append(true)
@@ -403,6 +424,99 @@ fn crc_table() -> &'static [u32; 256] {
     })
 }
 
+fn lock_directory(dir: &Path) -> Result<File> {
+    let path = dir.join(LOCK_FILE);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    restrict_file(&path)?;
+    lock_exclusive(&file).map_err(|e| {
+        StorageError::Locked(format!(
+            "{} is already open by another process ({e})",
+            dir.display()
+        ))
+    })?;
+    Ok(file)
+}
+
+fn lock_exclusive(file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+        unsafe extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LockFile(
+                handle: *mut core::ffi::c_void,
+                off_low: u32,
+                off_high: u32,
+                len_low: u32,
+                len_high: u32,
+            ) -> i32;
+        }
+        let ok = unsafe { LockFile(file.as_raw_handle(), 0, 0, 1, 0) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(())
+    }
+}
+
+fn restrict_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn restrict_file(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Tighten an existing file to owner-only access. Used for secrets that
+/// are written outside the WAL, such as the server transport key.
+pub fn restrict_secret_file(path: &Path) -> io::Result<()> {
+    restrict_file(path)
+}
+
 /// Standard CRC-32 (IEEE 802.3).
 fn crc32(data: &[u8]) -> u32 {
     let table = crc_table();
@@ -541,6 +655,36 @@ mod tests {
         drop(db);
         let db = Storage::open(dir.path()).unwrap();
         assert_eq!(db.get(b"only"), Some(&b"one"[..]));
+    }
+
+    #[test]
+    fn second_open_is_refused_while_locked() {
+        let dir = ciphra_testutil::tempdir();
+        let first = Storage::open(dir.path()).unwrap();
+        match Storage::open(dir.path()) {
+            Err(StorageError::Locked(_)) => {}
+            Err(other) => panic!("expected lock error, got {other:?}"),
+            Ok(_) => panic!("second open must fail"),
+        }
+        drop(first);
+        Storage::open(dir.path()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = ciphra_testutil::tempdir();
+        let mut db = Storage::open(dir.path()).unwrap();
+        db.put(b"k", b"v").unwrap();
+        let dir_mode = fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        let wal_mode = fs::metadata(dir.path().join(WAL_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(wal_mode, 0o600);
     }
 
     #[test]

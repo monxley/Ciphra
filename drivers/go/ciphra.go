@@ -76,6 +76,12 @@ func Open(dataDir, passphrase string) (*DB, error) {
 // it stores. serverKeyHex pins the server's static transport key (64 hex
 // chars); pass "" to trust on first use.
 func OpenRemote(addr, passphrase, serverKeyHex string) (*DB, error) {
+	return OpenRemoteWithToken(addr, passphrase, serverKeyHex, "")
+}
+
+// OpenRemoteWithToken is OpenRemote plus the server access token.
+// Pass an empty token when the server does not require one.
+func OpenRemoteWithToken(addr, passphrase, serverKeyHex, accessToken string) (*DB, error) {
 	cAddr := C.CString(addr)
 	defer C.free(unsafe.Pointer(cAddr))
 	cPass := C.CString(passphrase)
@@ -86,9 +92,14 @@ func OpenRemote(addr, passphrase, serverKeyHex string) (*DB, error) {
 		cKey = C.CString(serverKeyHex)
 		defer C.free(unsafe.Pointer(cKey))
 	}
+	var cToken *C.char
+	if accessToken != "" {
+		cToken = C.CString(accessToken)
+		defer C.free(unsafe.Pointer(cToken))
+	}
 
 	var errPtr *C.char
-	handle := C.ciphra_open_remote(cAddr, cPass, cKey, &errPtr)
+	handle := C.ciphra_open_remote(cAddr, cPass, cKey, cToken, &errPtr)
 	if handle == nil {
 		return nil, errors.New(takeString(errPtr))
 	}

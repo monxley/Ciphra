@@ -29,6 +29,10 @@ fn run() -> Result<(), String> {
     let mut listen = DEFAULT_LISTEN.to_string();
     let mut follow: Option<String> = None;
     let mut server_key: Option<[u8; 32]> = None;
+    let mut access_token: Option<Vec<u8>> = std::env::var("CIPHRA_ACCESS_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty())
+        .map(|token| token.into_bytes());
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -41,6 +45,12 @@ fn run() -> Result<(), String> {
             }
             "--follow" | "-f" => {
                 follow = Some(args.next().ok_or("--follow requires a leader address")?);
+            }
+            "--access-token" => {
+                let token = args
+                    .next()
+                    .ok_or("--access-token requires a token argument")?;
+                access_token = Some(token.into_bytes());
             }
             "--server-key" | "-k" => {
                 let hex = args
@@ -63,13 +73,20 @@ OPTIONS:
                             mirror its commit stream and serve reads locally.
     -k, --server-key <HEX>  Pin the leader's transport key (with --follow).
 
-This process holds no keys: clients connect with `ciphra --remote <ADDR>`
-and every byte that crosses the wire or touches this disk is ciphertext."
+This process holds only its transport identity, never a data key:
+clients connect with `ciphra --remote <ADDR>` and every stored byte
+is ciphertext the server cannot decrypt."
                 );
                 return Ok(());
             }
             other => return Err(format!("unknown argument: {other} (try --help)")),
         }
+    }
+
+    if !listen_is_loopback(&listen) && access_token.is_none() {
+        return Err(
+            "refusing to listen off loopback without --access-token or CIPHRA_ACCESS_TOKEN".into(),
+        );
     }
 
     let storage = Storage::open(&data_dir).map_err(|e| e.to_string())?;
@@ -81,10 +98,18 @@ and every byte that crosses the wire or touches this disk is ciphertext."
     let listener = TcpListener::bind(&listen).map_err(|e| e.to_string())?;
 
     if let Some(leader) = follow {
-        return run_replica(listener, storage, secret, public, leader, server_key);
+        return run_replica(
+            listener,
+            storage,
+            secret,
+            public,
+            leader,
+            server_key,
+            access_token,
+        );
     }
 
-    let shared = SharedStorage::new(storage);
+    let shared = SharedStorage::with_token(storage, false, access_token.clone());
     println!("ciphra-server: serving sealed storage from {data_dir} on {listen}");
     println!("(this process has no data keys and cannot decrypt what it stores)");
     println!("transport handshake: hybrid X25519 + ML-KEM-768");
@@ -104,8 +129,9 @@ fn run_replica(
     public: [u8; 32],
     leader: String,
     server_key: Option<[u8; 32]>,
+    access_token: Option<Vec<u8>>,
 ) -> Result<(), String> {
-    let shared = SharedStorage::read_only(storage);
+    let shared = SharedStorage::with_token(storage, true, access_token.clone());
     println!("ciphra-server: read-only replica of {leader}");
     println!("(writes are refused here; state is fed by the leader's commit stream)");
     if server_key.is_none() {
@@ -120,28 +146,29 @@ fn run_replica(
     let follow_handle = shared.clone();
     std::thread::spawn(move || {
         loop {
-            let result =
-                ciphra_net::follow(
-                    &leader,
-                    server_key,
-                    follow_handle.clone(),
-                    |event| match event {
-                        FollowEvent::Connected { authenticated, .. } => {
-                            let auth = if authenticated {
-                                "authenticated"
-                            } else {
-                                "unauthenticated"
-                            };
-                            println!("replica: connected to leader ({auth}), subscribing");
-                        }
-                        FollowEvent::Snapshot { seq, rows } => {
-                            println!("replica: applied snapshot at seq {seq} ({rows} rows)");
-                        }
-                        FollowEvent::Applied { seq, changes } => {
-                            println!("replica: applied commit seq {seq} ({changes} changes)");
-                        }
-                    },
-                );
+            let token = access_token.clone();
+            let result = ciphra_net::follow(
+                &leader,
+                server_key,
+                token.as_deref(),
+                follow_handle.clone(),
+                |event| match event {
+                    FollowEvent::Connected { authenticated, .. } => {
+                        let auth = if authenticated {
+                            "authenticated"
+                        } else {
+                            "unauthenticated"
+                        };
+                        println!("replica: connected to leader ({auth}), subscribing");
+                    }
+                    FollowEvent::Snapshot { seq, rows } => {
+                        println!("replica: applied snapshot at seq {seq} ({rows} rows)");
+                    }
+                    FollowEvent::Applied { seq, changes } => {
+                        println!("replica: applied commit seq {seq} ({changes} changes)");
+                    }
+                },
+            );
             if let Err(e) = result {
                 eprintln!("replica: stream ended ({e}); reconnecting in 2s");
             }
@@ -150,6 +177,13 @@ fn run_replica(
     });
 
     ciphra_net::serve(listener, shared, secret).map_err(|e| e.to_string())
+}
+
+fn listen_is_loopback(listen: &str) -> bool {
+    listen.starts_with("127.")
+        || listen.starts_with("localhost:")
+        || listen.starts_with("[::1]:")
+        || listen == "localhost"
 }
 
 fn parse_key(hex: &str) -> Result<[u8; 32], String> {
@@ -177,7 +211,11 @@ fn load_or_create_identity(data_dir: &str) -> Result<([u8; 32], [u8; 32]), Strin
         let identity = ServerIdentity::generate();
         let secret = identity.secret_bytes();
         std::fs::write(&path, secret).map_err(|e| e.to_string())?;
+        ciphra_storage::restrict_secret_file(&path).map_err(|e| e.to_string())?;
         secret
+    };
+    if path.exists() {
+        ciphra_storage::restrict_secret_file(&path).map_err(|e| e.to_string())?;
     };
     let public = ServerIdentity::from_secret(secret).public;
     Ok((secret, public))

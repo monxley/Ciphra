@@ -34,7 +34,7 @@ function libraryPath() {
     const p = join(root, "target", build, name);
     if (existsSync(p)) return p;
   }
-  return name; // let the loader search system paths
+  throw new Error("libciphra not found; set CIPHRA_LIB or build the library");
 }
 
 const { symbols: lib } = dlopen(libraryPath(), {
@@ -44,7 +44,7 @@ const { symbols: lib } = dlopen(libraryPath(), {
     returns: FFIType.ptr,
   },
   ciphra_open_remote: {
-    args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+    args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
     returns: FFIType.ptr,
   },
   ciphra_execute: {
@@ -89,13 +89,15 @@ export class Ciphra {
 
   // serverKey pins the server's static transport key (64 hex chars);
   // pass null/undefined to trust on first use.
-  static openRemote(addr, passphrase, serverKey = null) {
+  static openRemote(addr, passphrase, serverKey = null, accessToken = null) {
     const errSlot = new BigInt64Array(1);
     const key = serverKey ? cstr(serverKey) : null;
+    const token = accessToken ? cstr(accessToken) : null;
     const handle = lib.ciphra_open_remote(
       cstr(addr),
       cstr(passphrase),
       key,
+      token,
       ptr(errSlot),
     );
     return Ciphra.#checked(handle, errSlot);

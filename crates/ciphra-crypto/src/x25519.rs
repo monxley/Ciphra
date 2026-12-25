@@ -328,8 +328,16 @@ impl SecretKey {
     }
 
     /// The shared secret `scalar * their_public`.
-    pub fn diffie_hellman(&self, their_public: &[u8; 32]) -> [u8; 32] {
-        scalarmult(&self.0, their_public)
+    ///
+    /// Returns `None` when the result is the all-zero point, which a
+    /// low-order public key can force.
+    pub fn diffie_hellman(&self, their_public: &[u8; 32]) -> Option<[u8; 32]> {
+        let shared = scalarmult(&self.0, their_public);
+        let mut diff = 0u8;
+        for byte in shared {
+            diff |= byte;
+        }
+        if diff == 0 { None } else { Some(shared) }
     }
 }
 
@@ -379,13 +387,19 @@ mod tests {
         );
         let shared = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742";
         assert_eq!(
-            alice.diffie_hellman(&bob.public_key()).to_vec(),
+            alice.diffie_hellman(&bob.public_key()).unwrap().to_vec(),
             hex(shared)
         );
         assert_eq!(
-            bob.diffie_hellman(&alice.public_key()).to_vec(),
+            bob.diffie_hellman(&alice.public_key()).unwrap().to_vec(),
             hex(shared)
         );
+    }
+
+    #[test]
+    fn all_zero_shared_secret_is_rejected() {
+        let alice = SecretKey::from_bytes([7u8; 32]);
+        assert!(alice.diffie_hellman(&[0u8; 32]).is_none());
     }
 
     #[test]

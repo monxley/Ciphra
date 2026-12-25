@@ -45,7 +45,6 @@ def _candidate_paths() -> list[str]:
     return [
         os.path.join(root, "target", "release", name),
         os.path.join(root, "target", "debug", name),
-        name,  # let the loader search the system paths
     ]
 
 
@@ -68,7 +67,7 @@ def _load_lib(lib_path: Optional[str]) -> ctypes.CDLL:
     lib.ciphra_version.restype = c_char_p
     lib.ciphra_open.argtypes = [c_char_p, c_char_p, POINTER(c_void_p)]
     lib.ciphra_open.restype = c_void_p
-    lib.ciphra_open_remote.argtypes = [c_char_p, c_char_p, c_char_p, POINTER(c_void_p)]
+    lib.ciphra_open_remote.argtypes = [c_char_p, c_char_p, c_char_p, c_char_p, POINTER(c_void_p)]
     lib.ciphra_open_remote.restype = c_void_p
     lib.ciphra_execute.argtypes = [c_void_p, c_char_p, POINTER(c_void_p)]
     lib.ciphra_execute.restype = c_void_p
@@ -115,6 +114,7 @@ class Ciphra:
         passphrase: str,
         *,
         server_key: Optional[str] = None,
+        access_token: Optional[str] = None,
         lib_path: Optional[str] = None,
     ) -> "Ciphra":
         """Connect to a ``ciphra-server`` and open the database it stores.
@@ -125,8 +125,9 @@ class Ciphra:
         lib = _load_lib(lib_path)
         err = c_void_p()
         key = server_key.encode("utf-8") if server_key else None
+        token = access_token.encode("utf-8") if access_token else None
         handle = lib.ciphra_open_remote(
-            addr.encode("utf-8"), passphrase.encode("utf-8"), key, byref(err)
+            addr.encode("utf-8"), passphrase.encode("utf-8"), key, token, byref(err)
         )
         return cls._checked(lib, handle, err)
 

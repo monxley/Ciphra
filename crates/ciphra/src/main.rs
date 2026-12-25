@@ -12,7 +12,6 @@ use ciphra_engine::{DataType, Engine, KdfParams, QueryResult, Value};
 const DEFAULT_DATA_DIR: &str = "./ciphra-data";
 const PASSPHRASE_ENV: &str = "CIPHRA_PASSPHRASE";
 const NEW_PASSPHRASE_ENV: &str = "CIPHRA_NEW_PASSPHRASE";
-const DEV_PASSPHRASE: &str = "ciphra-dev-only";
 
 fn main() -> ExitCode {
     match run() {
@@ -43,6 +42,9 @@ fn run() -> Result<ExitCode, String> {
     let mut restore: Option<String> = None;
     let mut remote: Option<String> = None;
     let mut server_key: Option<String> = None;
+    let mut access_token: Option<String> = std::env::var("CIPHRA_ACCESS_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
     let mut import_mysql: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
@@ -67,6 +69,12 @@ fn run() -> Result<ExitCode, String> {
             "--server-key" => {
                 server_key = Some(args.next().ok_or("--server-key requires a hex key")?);
             }
+            "--access-token" => {
+                access_token = Some(
+                    args.next()
+                        .ok_or("--access-token requires a token argument")?,
+                );
+            }
             "--import-mysql" => {
                 import_mysql = Some(
                     args.next()
@@ -88,10 +96,9 @@ fn run() -> Result<ExitCode, String> {
     let passphrase = match std::env::var(PASSPHRASE_ENV) {
         Ok(p) if !p.is_empty() => p,
         _ => {
-            eprintln!(
-                "warning: {PASSPHRASE_ENV} is not set; using an INSECURE development passphrase"
-            );
-            DEV_PASSPHRASE.to_string()
+            return Err(format!(
+                "{PASSPHRASE_ENV} must be set to a non-empty passphrase"
+            ));
         }
     };
 
@@ -121,8 +128,14 @@ run them on the host that owns it"
     };
     let mut engine = match &remote {
         Some(addr) => {
-            let engine =
-                Engine::open_remote(addr, &passphrase, pinned).map_err(|e| e.to_string())?;
+            let engine = Engine::open_remote_with_kdf(
+                addr,
+                &passphrase,
+                pinned,
+                access_token.as_deref().map(str::as_bytes),
+                ciphra_engine::KdfParams::recommended(),
+            )
+            .map_err(|e| e.to_string())?;
             if pinned.is_none() {
                 eprintln!(
                     "warning: connected without --server-key; the channel is encrypted and \
@@ -260,15 +273,12 @@ REPL COMMANDS:
     );
 }
 
-fn passphrase_from_env() -> String {
+fn passphrase_from_env() -> Result<String, String> {
     match std::env::var(PASSPHRASE_ENV) {
-        Ok(p) if !p.is_empty() => p,
-        _ => {
-            eprintln!(
-                "warning: {PASSPHRASE_ENV} is not set; using an INSECURE development passphrase"
-            );
-            DEV_PASSPHRASE.to_string()
-        }
+        Ok(p) if !p.is_empty() => Ok(p),
+        _ => Err(format!(
+            "{PASSPHRASE_ENV} must be set to a non-empty passphrase"
+        )),
     }
 }
 
@@ -298,7 +308,7 @@ fn run_serve(args: &[String]) -> Result<ExitCode, String> {
         i += 1;
     }
     let addr = pgwire.ok_or("ciphra serve requires --pgwire host:port")?;
-    let engine = Engine::open(&data_dir, &passphrase_from_env()).map_err(|e| e.to_string())?;
+    let engine = Engine::open(&data_dir, &passphrase_from_env()?).map_err(|e| e.to_string())?;
     let listener = TcpListener::bind(&addr).map_err(|e| format!("cannot bind {addr}: {e}"))?;
     eprintln!("ciphra pgwire listening on {addr}");
     pgwire::serve(listener, engine).map_err(|e| e.to_string())?;

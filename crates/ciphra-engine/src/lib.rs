@@ -43,7 +43,8 @@
 //! crash recovery — a torn statement is dropped whole, never applied
 //! partially. Readers still tolerate a dangling index entry (treated
 //! as absent) as defense in depth for databases written before batch
-//! records. Multi-statement transactions are on the roadmap.
+//! records. `BEGIN` / `COMMIT` / `ROLLBACK` buffer writes in the engine
+//! and flush them as one atomic batch.
 
 mod codec;
 mod completeness;
@@ -74,6 +75,8 @@ use ciphra_storage::{Batch, Storage, StorageError};
 enum Backend {
     Local(Storage),
     Remote(RemoteStorage),
+    /// Lock released; the handle is about to be replaced.
+    Closed,
 }
 
 /// Sealed-byte storage with an optional transaction overlay. When a
@@ -211,10 +214,20 @@ impl Store {
 
     // -- backend passthroughs (no overlay) --------------------------------
 
+    fn release(&mut self) {
+        self.backend = Backend::Closed;
+        self.overlay = None;
+    }
+
+    fn closed() -> EngineError {
+        EngineError::Schema("database handle is closed".into())
+    }
+
     fn backend_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         match &self.backend {
             Backend::Local(s) => Ok(s.get(key).map(<[u8]>::to_vec)),
             Backend::Remote(r) => Ok(r.get(key)?),
+            Backend::Closed => Err(Self::closed()),
         }
     }
 
@@ -225,6 +238,7 @@ impl Store {
                 .map(|(k, v)| (k.to_vec(), v.to_vec()))
                 .collect()),
             Backend::Remote(r) => Ok(r.scan_prefix(prefix)?),
+            Backend::Closed => Err(Self::closed()),
         }
     }
 
@@ -232,6 +246,7 @@ impl Store {
         match &mut self.backend {
             Backend::Local(s) => s.put(key, value)?,
             Backend::Remote(r) => r.put(key, value)?,
+            Backend::Closed => return Err(Self::closed()),
         }
         Ok(())
     }
@@ -240,6 +255,7 @@ impl Store {
         match &mut self.backend {
             Backend::Local(s) => s.commit(batch)?,
             Backend::Remote(r) => r.commit(&batch)?,
+            Backend::Closed => return Err(Self::closed()),
         }
         Ok(())
     }
@@ -248,6 +264,7 @@ impl Store {
         match &self.backend {
             Backend::Local(s) => Ok(s.dump()),
             Backend::Remote(r) => Ok(r.dump()?),
+            Backend::Closed => Err(Self::closed()),
         }
     }
 }
@@ -264,6 +281,10 @@ const KEYPARAMS_KEY: &[u8] = b"\x00keyparams";
 const ROTATE_TMP_DIR: &str = ".rotate-tmp";
 /// Prefix of sealed range-index blobs: `z\x00<tag16><col u16 BE>`.
 const RANGE_PREFIX: &[u8] = b"z\x00";
+/// Generation sidecars. The current generation of an object is sealed
+/// here and bound into that object's AAD, so an older envelope of the
+/// same key no longer opens.
+const GEN_PREFIX: &[u8] = b"g\x00";
 /// Prefix of forward-private SSE equality entries: `f\x00<tag16><col><label16>`.
 const SSE_PREFIX: &[u8] = b"f\x00";
 /// Prefix of sealed SSE keyword counters: `c\x00<tag16><col><kwtag16>`.
@@ -730,7 +751,7 @@ impl Engine {
     /// server holds sealed bytes only (ADR-0003): the passphrase, every
     /// derived key and all plaintext stay on this side of the wire.
     pub fn open_remote(addr: &str, passphrase: &str, pinned: Option<[u8; 32]>) -> Result<Self> {
-        Self::open_remote_with_kdf(addr, passphrase, pinned, KdfParams::recommended())
+        Self::open_remote_with_kdf(addr, passphrase, pinned, None, KdfParams::recommended())
     }
 
     /// [`Engine::open_remote`] with explicit KDF parameters for a
@@ -739,9 +760,11 @@ impl Engine {
         addr: &str,
         passphrase: &str,
         pinned: Option<[u8; 32]>,
+        access_token: Option<&[u8]>,
         kdf: KdfParams,
     ) -> Result<Self> {
-        let remote = RemoteStorage::connect(addr, pinned).map_err(StorageError::Io)?;
+        let remote =
+            RemoteStorage::connect(addr, pinned, access_token).map_err(StorageError::Io)?;
         Self::open_store(Store::remote(remote), None, passphrase, kdf)
     }
 
@@ -762,18 +785,23 @@ impl Engine {
             }
         };
 
+        check_kdf(kdf, &salt)?;
         let master = kdf.derive(passphrase, &salt);
 
         let canary_key = master.derive_key("canary");
         match store.get(CANARY_KEY)? {
             Some(sealed) => {
-                canary_key
-                    .open(&sealed, CANARY_KEY)
+                open_with_generation(&store, &master, &canary_key, CANARY_KEY, &sealed)
                     .map_err(|_| EngineError::BadPassphrase)?;
             }
             None => {
-                let sealed = canary_key.seal(CANARY_PLAINTEXT, CANARY_KEY);
-                store.put(CANARY_KEY, &sealed)?;
+                put_generated(
+                    &mut store,
+                    &master,
+                    &canary_key,
+                    CANARY_KEY,
+                    CANARY_PLAINTEXT,
+                )?;
             }
         }
 
@@ -783,18 +811,19 @@ impl Engine {
         let audit_head = match store.get(AUDIT_HEAD_KEY)? {
             None => (0, [0u8; 32]),
             Some(sealed) => {
-                let plain = audit_key.open(&sealed, AUDIT_HEAD_KEY)?;
-                if plain.len() != 8 + 32 {
+                let plain =
+                    open_with_generation(&store, &master, &audit_key, AUDIT_HEAD_KEY, &sealed)?;
+                if plain.len() != 8 + 32 + 32 {
                     return Err(EngineError::Corrupt("bad audit head".into()));
                 }
                 (
                     u64::from_le_bytes(plain[..8].try_into().unwrap()),
-                    plain[8..].try_into().unwrap(),
+                    plain[8..40].try_into().unwrap(),
                 )
             }
         };
 
-        Ok(Engine {
+        let engine = Engine {
             store,
             master,
             dir,
@@ -804,7 +833,11 @@ impl Engine {
             sse_pending: RefCell::new(BTreeMap::new()),
             last_proof: RefCell::new(None),
             last_padded_len: RefCell::new(0),
-        })
+        };
+        // A database whose history does not recompute is not opened.
+        // Whole-file rollback still needs an externally stored root.
+        engine.audit_verify()?;
+        Ok(engine)
     }
 
     /// Write a consistent, sealed snapshot of the database to `path`.
@@ -866,8 +899,8 @@ impl Engine {
         let mut entries = Vec::new();
         let mut root = [0u8; 32];
         for (key, sealed) in self.store.scan_prefix(AUDIT_PREFIX)? {
-            let plain = audit_key
-                .open(&sealed, &key)
+            let plain = self
+                .open_record(&audit_key, &key, &sealed)
                 .map_err(|_| EngineError::Audit("audit entry failed authentication".into()))?;
             let entry = AuditEntry::decode(&plain)?;
             if entry.seq != entries.len() as u64 {
@@ -891,7 +924,61 @@ impl Engine {
                 "audit head does not match the recomputed chain".into(),
             ));
         }
+        self.verify_generation_commitment()?;
         Ok(entries)
+    }
+
+    /// Hash of every generation sidecar, in key order. Stored inside the
+    /// sealed audit head so a rolled-back object generation fails verify
+    /// even when the linear chain itself is untouched.
+    fn generation_commitment(&self, pending: &Batch) -> Result<[u8; 32]> {
+        let mut gens: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        for (key, sealed) in self.store.scan_prefix(GEN_PREFIX)? {
+            gens.insert(key.clone(), open_generation(&self.master, &key, &sealed)?);
+        }
+        for (is_delete, key, value) in pending.entries() {
+            if !key.starts_with(GEN_PREFIX) {
+                continue;
+            }
+            if is_delete {
+                gens.remove(key);
+            } else {
+                gens.insert(key.to_vec(), open_generation(&self.master, key, value)?);
+            }
+        }
+        // The audit head stores this commitment, so its own generation
+        // cannot be an input: sealing the head would change the hash
+        // after the hash had already been written into it.
+        gens.remove(&generation_key(AUDIT_HEAD_KEY));
+        let mut hasher = ciphra_crypto::Sha256::new();
+        for (key, generation) in &gens {
+            hasher.update(&(key.len() as u64).to_le_bytes());
+            hasher.update(key);
+            hasher.update(&generation.to_le_bytes());
+        }
+        Ok(hasher.finalize())
+    }
+
+    fn verify_generation_commitment(&self) -> Result<()> {
+        let Some(sealed) = self.store.get(AUDIT_HEAD_KEY)? else {
+            if self.audit_head.0 == 0 {
+                return Ok(());
+            }
+            return Err(EngineError::Audit("audit head is missing".into()));
+        };
+        let audit_key = self.master.derive_key("audit");
+        let plain = self.open_record(&audit_key, AUDIT_HEAD_KEY, &sealed)?;
+        if plain.len() != 8 + 32 + 32 {
+            return Err(EngineError::Corrupt("bad audit head".into()));
+        }
+        let stored: [u8; 32] = plain[40..].try_into().unwrap();
+        let actual = self.generation_commitment(&Batch::new())?;
+        if stored != actual {
+            return Err(EngineError::Audit(
+                "live object generations do not match the audit head".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The ML-DSA public key for this database's audit-root signatures.
@@ -1050,7 +1137,7 @@ impl Engine {
             for (key, sealed) in self.store.scan_prefix(&self.row_prefix(&name))? {
                 rows.push((
                     rowid_from_key(&key),
-                    codec::decode_row(&table_key.open(&sealed, &key)?)?,
+                    codec::decode_row(&self.open_record(&table_key, &key, &sealed)?)?,
                 ));
             }
             snapshot.push((schema, seq, rows));
@@ -1065,14 +1152,13 @@ impl Engine {
         for (schema, seq, rows) in snapshot {
             // One batch (one fsync) per table.
             let mut writes = Batch::new();
-            fresh.add_schema(&mut writes, &schema);
+            fresh.add_schema(&mut writes, &schema)?;
             let table_key = fresh.table_key(&schema.name);
-            fresh.add_seq(&mut writes, &schema.name, &table_key, seq);
+            fresh.add_seq(&mut writes, &schema.name, &table_key, seq)?;
             let maintained = maintained_columns(&schema);
             for (rowid, row) in &rows {
                 let key = fresh.row_key(&schema.name, *rowid);
-                let sealed = table_key.seal(&codec::encode_row(row), &key);
-                writes.put(&key, &sealed);
+                fresh.seal_record(&mut writes, &table_key, &key, &codec::encode_row(row))?;
                 for &col in &maintained {
                     if row[col] != Value::Null {
                         fresh.add_index_entry(
@@ -1105,8 +1191,8 @@ impl Engine {
         let new_audit = fresh.master.derive_key("audit");
         let mut audit_writes = Batch::new();
         for (key, sealed) in self.store.scan_prefix(AUDIT_PREFIX)? {
-            let plain = old_audit.open(&sealed, &key)?;
-            audit_writes.put(&key, &new_audit.seal(&plain, &key));
+            let plain = self.open_record(&old_audit, &key, &sealed)?;
+            fresh.seal_record(&mut audit_writes, &new_audit, &key, &plain)?;
         }
         fresh.store.commit(audit_writes)?;
         fresh.audit_head = self.audit_head;
@@ -1124,7 +1210,8 @@ impl Engine {
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_file(dir.join(KEYPARAMS_FILE));
 
-        // Reopen through the recorded (new) parameters.
+        // Drop this handle's directory lock before reopening the replaced WAL.
+        self.store.release();
         *self = Engine::open(&dir, new_passphrase)?;
         Ok(())
     }
@@ -1172,7 +1259,7 @@ impl Engine {
         let catalog_key = self.master.derive_key("catalog");
         let mut names = Vec::new();
         for (key, sealed) in self.store.scan_prefix(CATALOG_PREFIX)? {
-            let plain = catalog_key.open(&sealed, &key)?;
+            let plain = self.open_record(&catalog_key, &key, &sealed)?;
             names.push(codec::decode_schema(&plain)?.name);
         }
         names.sort();
@@ -1185,7 +1272,7 @@ impl Engine {
         match self.store.get(&key)? {
             None => Ok(None),
             Some(sealed) => {
-                let plain = self.master.derive_key("catalog").open(&sealed, &key)?;
+                let plain = self.open_record(&self.master.derive_key("catalog"), &key, &sealed)?;
                 Ok(Some(codec::decode_schema(&plain)?))
             }
         }
@@ -1395,7 +1482,7 @@ impl Engine {
             columns,
         };
         let mut batch = Batch::new();
-        self.add_schema(&mut batch, &schema);
+        self.add_schema(&mut batch, &schema)?;
         let tag = self.table_tag(&name);
         self.commit_audited(audit_kind::CREATE_TABLE, tag, batch)?;
         Ok(QueryResult::Created(name))
@@ -1426,7 +1513,7 @@ impl Engine {
         let table_key = self.table_key(table);
         let mut batch = Batch::new();
         for (key, sealed) in self.store.scan_prefix(&self.row_prefix(table))? {
-            let row = codec::decode_row(&table_key.open(&sealed, &key)?)?;
+            let row = codec::decode_row(&self.open_record(&table_key, &key, &sealed)?)?;
             if row[col] != Value::Null {
                 self.add_index_entry(
                     &mut batch,
@@ -1439,7 +1526,7 @@ impl Engine {
             }
         }
         schema.columns[col].indexed = true;
-        self.add_schema(&mut batch, &schema);
+        self.add_schema(&mut batch, &schema)?;
         self.commit_audited(audit_kind::CREATE_INDEX, self.table_tag(table), batch)?;
         Ok(QueryResult::IndexCreated {
             table: table.to_string(),
@@ -1466,11 +1553,11 @@ impl Engine {
             self.sse_counter_prefix(table, col),
         ] {
             for (key, _) in self.store.scan_prefix(&prefix)? {
-                batch.delete(&key);
+                self.delete_record(&mut batch, &key)?;
             }
         }
         schema.columns[col].indexed = false;
-        self.add_schema(&mut batch, &schema);
+        self.add_schema(&mut batch, &schema)?;
         self.commit_audited(audit_kind::DROP_INDEX, self.table_tag(table), batch)?;
         Ok(QueryResult::IndexDropped {
             table: table.to_string(),
@@ -1499,7 +1586,7 @@ impl Engine {
         let table_key = self.table_key(table);
         let mut entries: Vec<(Value, u64)> = Vec::new();
         for (key, sealed) in self.store.scan_prefix(&self.row_prefix(table))? {
-            let row = codec::decode_row(&table_key.open(&sealed, &key)?)?;
+            let row = codec::decode_row(&self.open_record(&table_key, &key, &sealed)?)?;
             if row[col] != Value::Null {
                 entries.push((row[col].clone(), rowid_from_key(&key)));
             }
@@ -1508,7 +1595,7 @@ impl Engine {
         let mut batch = Batch::new();
         self.add_range_blob(&mut batch, table, &table_key, col, &entries)?;
         schema.columns[col].range_indexed = true;
-        self.add_schema(&mut batch, &schema);
+        self.add_schema(&mut batch, &schema)?;
         self.commit_audited(audit_kind::CREATE_INDEX, self.table_tag(table), batch)?;
         Ok(QueryResult::IndexCreated {
             table: table.to_string(),
@@ -1528,15 +1615,15 @@ impl Engine {
             )));
         }
         let mut batch = Batch::new();
-        batch.delete(&self.range_index_key(table, col));
+        self.delete_record(&mut batch, &self.range_index_key(table, col))?;
         for (key, _) in self
             .store
             .scan_prefix(&self.ore_column_prefix(table, col))?
         {
-            batch.delete(&key);
+            self.delete_record(&mut batch, &key)?;
         }
         schema.columns[col].range_indexed = false;
-        self.add_schema(&mut batch, &schema);
+        self.add_schema(&mut batch, &schema)?;
         self.commit_audited(audit_kind::DROP_INDEX, self.table_tag(table), batch)?;
         Ok(QueryResult::IndexDropped {
             table: table.to_string(),
@@ -1557,11 +1644,11 @@ impl Engine {
             self.ore_table_prefix(name),
         ] {
             for (key, _) in self.store.scan_prefix(&prefix)? {
-                batch.delete(&key);
+                self.delete_record(&mut batch, &key)?;
             }
         }
-        batch.delete(&self.seq_key(name));
-        batch.delete(&self.catalog_key(name));
+        self.delete_record(&mut batch, &self.seq_key(name))?;
+        self.delete_record(&mut batch, &self.catalog_key(name))?;
         self.commit_audited(audit_kind::DROP_TABLE, self.table_tag(name), batch)?;
         Ok(QueryResult::Dropped(name.to_string()))
     }
@@ -1639,8 +1726,7 @@ impl Engine {
         let mut writes = Batch::new();
         for row in &inserted_rows {
             let key = self.row_key(table, next_id);
-            let sealed = table_key.seal(&codec::encode_row(row), &key);
-            writes.put(&key, &sealed);
+            self.seal_record(&mut writes, &table_key, &key, &codec::encode_row(row))?;
             for &col in &maintained {
                 if row[col] != Value::Null {
                     self.add_index_entry(&mut writes, table, &table_key, col, &row[col], next_id)?;
@@ -1648,7 +1734,7 @@ impl Engine {
             }
             next_id += 1;
         }
-        self.add_seq(&mut writes, table, &table_key, next_id);
+        self.add_seq(&mut writes, table, &table_key, next_id)?;
         for col in range_indexed_columns(&schema) {
             let mut entries = self.load_range_index(table, &table_key, col)?;
             let first_id = next_id - count as u64;
@@ -1908,8 +1994,7 @@ impl Engine {
                     }
                 }
             }
-            let sealed = table_key.seal(&codec::encode_row(new_row), key);
-            writes.put(key, &sealed);
+            self.seal_record(&mut writes, &table_key, key, &codec::encode_row(new_row))?;
         }
         for col in range_indexed_columns(&schema) {
             if changed.iter().all(|(_, o, n)| o[col] == n[col]) {
@@ -1958,7 +2043,7 @@ impl Engine {
                     self.remove_index_entry(&mut writes, table, &table_key, col, &row[col], rowid)?;
                 }
             }
-            writes.delete(key);
+            self.delete_record(&mut writes, key)?;
         }
         for col in range_indexed_columns(&schema) {
             if doomed.iter().all(|(_, row)| row[col] == Value::Null) {
@@ -1984,6 +2069,66 @@ impl Engine {
 
     fn table_key(&self, table: &str) -> CipherKey {
         self.master.derive_key(&format!("table:{table}"))
+    }
+
+    fn generation_cipher(&self) -> CipherKey {
+        self.master.derive_key("generation")
+    }
+
+    fn current_generation(&self, object_key: &[u8]) -> Result<u64> {
+        read_generation(&self.store, &self.master, object_key)
+    }
+
+    /// Seal `plain` under the next generation of `object_key` and record
+    /// that generation in the same batch.
+    fn seal_record(
+        &self,
+        batch: &mut Batch,
+        cipher: &CipherKey,
+        object_key: &[u8],
+        plain: &[u8],
+    ) -> Result<()> {
+        let mut next = self.current_generation(object_key)?;
+        for (is_delete, key, value) in batch.entries() {
+            if key == generation_key(object_key).as_slice() {
+                if is_delete {
+                    next = 0;
+                } else {
+                    next = open_generation(&self.master, key, value)?;
+                }
+            }
+        }
+        next = next.saturating_add(1);
+        let sealed = cipher.seal(plain, &aad_with_generation(object_key, next));
+        batch.put(object_key, &sealed);
+        let gkey = generation_key(object_key);
+        let gsealed = self.generation_cipher().seal(&next.to_le_bytes(), &gkey);
+        batch.put(&gkey, &gsealed);
+        Ok(())
+    }
+
+    fn open_record(&self, cipher: &CipherKey, object_key: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
+        let generation = self.current_generation(object_key)?;
+        if generation == 0 {
+            return Err(EngineError::Corrupt(
+                "sealed object has no generation".into(),
+            ));
+        }
+        cipher
+            .open(sealed, &aad_with_generation(object_key, generation))
+            .map_err(EngineError::from)
+    }
+
+    /// Delete an object and advance its generation so the previous
+    /// envelope cannot be dropped back onto the same key.
+    fn delete_record(&self, batch: &mut Batch, object_key: &[u8]) -> Result<()> {
+        let mut next = self.current_generation(object_key)?;
+        next = next.saturating_add(1);
+        batch.delete(object_key);
+        let gkey = generation_key(object_key);
+        let gsealed = self.generation_cipher().seal(&next.to_le_bytes(), &gkey);
+        batch.put(&gkey, &gsealed);
+        Ok(())
     }
 
     /// Opaque identifier for a table inside storage keys. Deterministic
@@ -2116,7 +2261,7 @@ impl Engine {
         match self.store.get(&key)? {
             None => Ok(0),
             Some(sealed) => {
-                let plain = table_key.open(&sealed, &key)?;
+                let plain = self.open_record(table_key, &key, &sealed)?;
                 let bytes: [u8; 8] = plain
                     .as_slice()
                     .try_into()
@@ -2134,11 +2279,11 @@ impl Engine {
         col: usize,
         value: &Value,
         counter: u64,
-    ) {
+    ) -> Result<()> {
         let key = self.sse_counter_key(table, col, value);
-        let sealed = table_key.seal(&counter.to_le_bytes(), &key);
-        batch.put(&key, &sealed);
+        self.seal_record(batch, table_key, &key, &counter.to_le_bytes())?;
         self.sse_pending.borrow_mut().insert(key, counter);
+        Ok(())
     }
 
     /// Row ids holding `value` in column `col`. Forward-private SSE is
@@ -2154,7 +2299,7 @@ impl Engine {
         let mut rowids = self.sse_rowids(table, table_key, col, value)?;
         let prefix = self.index_value_prefix(table, col, value);
         for (key, sealed) in self.store.scan_prefix(&prefix)? {
-            table_key.open(&sealed, &key)?;
+            self.open_record(table_key, &key, &sealed)?;
             let id = rowid_from_key(&key);
             if !rowids.contains(&id) {
                 rowids.push(id);
@@ -2179,7 +2324,7 @@ impl Engine {
             let label = ciphra_crypto::sse::insert_label(&prf, &encoded, c);
             let key = self.sse_entry_key(table, col, &label);
             if let Some(sealed) = self.store.get(&key)? {
-                let plain = table_key.open(&sealed, &key)?;
+                let plain = self.open_record(table_key, &key, &sealed)?;
                 let bytes: [u8; 8] = plain
                     .as_slice()
                     .try_into()
@@ -2206,7 +2351,7 @@ impl Engine {
             let key = self.sse_entry_key(table, col, &label);
             let rowid = match self.store.get(&key)? {
                 Some(sealed) => {
-                    let plain = table_key.open(&sealed, &key)?;
+                    let plain = self.open_record(table_key, &key, &sealed)?;
                     let bytes: [u8; 8] = plain
                         .as_slice()
                         .try_into()
@@ -2247,7 +2392,7 @@ impl Engine {
         let key = self.range_index_key(table, col);
         match self.store.get(&key)? {
             None => Ok(Vec::new()),
-            Some(sealed) => codec::decode_range_blob(&table_key.open(&sealed, &key)?),
+            Some(sealed) => codec::decode_range_blob(&self.open_record(table_key, &key, &sealed)?),
         }
     }
 
@@ -2261,8 +2406,7 @@ impl Engine {
         entries: &[(Value, u64)],
     ) -> Result<()> {
         let key = self.range_index_key(table, col);
-        let sealed = table_key.seal(&codec::encode_range_blob(entries), &key);
-        batch.put(&key, &sealed);
+        self.seal_record(batch, table_key, &key, &codec::encode_range_blob(entries))?;
         self.rewrite_ore_tokens(batch, table, table_key, col, entries)
     }
 
@@ -2288,7 +2432,7 @@ impl Engine {
             .store
             .scan_prefix(&self.ore_column_prefix(table, col))?
         {
-            batch.delete(&key);
+            self.delete_record(batch, &key)?;
         }
         let n = entries.len();
         let ore_key = self.ore_prf_key(table, col);
@@ -2300,8 +2444,7 @@ impl Engine {
             key.extend_from_slice(&token);
             let mut payload = encoded;
             payload.extend_from_slice(&rowid.to_le_bytes());
-            let sealed = table_key.seal(&payload, &key);
-            batch.put(&key, &sealed);
+            self.seal_record(batch, table_key, &key, &payload)?;
         }
         Ok(())
     }
@@ -2322,10 +2465,8 @@ impl Engine {
             next,
         );
         let key = self.sse_entry_key(table, col, &label);
-        let sealed = table_key.seal(&rowid.to_le_bytes(), &key);
-        batch.put(&key, &sealed);
-        self.store_sse_counter(batch, table, table_key, col, value, next);
-        Ok(())
+        self.seal_record(batch, table_key, &key, &rowid.to_le_bytes())?;
+        self.store_sse_counter(batch, table, table_key, col, value, next)
     }
 
     fn remove_index_entry(
@@ -2344,9 +2485,9 @@ impl Engine {
             let label = ciphra_crypto::sse::insert_label(&prf, &encoded, c);
             let key = self.sse_entry_key(table, col, &label);
             if let Some(sealed) = self.store.get(&key)? {
-                let plain = table_key.open(&sealed, &key)?;
+                let plain = self.open_record(table_key, &key, &sealed)?;
                 if plain.as_slice() == rowid.to_le_bytes() {
-                    batch.delete(&key);
+                    self.delete_record(batch, &key)?;
                     break;
                 }
             }
@@ -2354,7 +2495,9 @@ impl Engine {
         // Legacy DET entry, if this database still has one.
         let mut legacy = self.index_value_prefix(table, col, value);
         legacy.extend_from_slice(&rowid.to_be_bytes());
-        batch.delete(&legacy);
+        if self.store.get(&legacy)?.is_some() {
+            self.delete_record(batch, &legacy)?;
+        }
         Ok(())
     }
 
@@ -2537,7 +2680,7 @@ impl Engine {
             padding::strip_sealed_batch(padded).map_err(|e| EngineError::Corrupt(e.into()))?;
         let mut rows = Vec::new();
         for (key, sealed) in keys.into_iter().zip(stripped) {
-            let row = codec::decode_row(&table_key.open(&sealed, &key)?)?;
+            let row = codec::decode_row(&self.open_record(table_key, &key, &sealed)?)?;
             rows.push((key, row));
         }
         Ok(rows)
@@ -2562,7 +2705,7 @@ impl Engine {
                 return Err(EngineError::Corrupt("bad ORE token key".into()));
             }
             let token: [u8; 32] = key[key.len() - 32..].try_into().unwrap();
-            let plain = table_key.open(&sealed, &key)?;
+            let plain = self.open_record(table_key, &key, &sealed)?;
             if plain.len() < 8 {
                 return Err(EngineError::Corrupt("bad ORE payload".into()));
             }
@@ -2592,13 +2735,14 @@ impl Engine {
     }
 
     /// Seal a schema into the batch's catalog entry.
-    fn add_schema(&self, batch: &mut Batch, schema: &TableSchema) {
+    fn add_schema(&self, batch: &mut Batch, schema: &TableSchema) -> Result<()> {
         let key = self.catalog_key(&schema.name);
-        let sealed = self
-            .master
-            .derive_key("catalog")
-            .seal(&codec::encode_schema(schema), &key);
-        batch.put(&key, &sealed);
+        self.seal_record(
+            batch,
+            &self.master.derive_key("catalog"),
+            &key,
+            &codec::encode_schema(schema),
+        )
     }
 
     /// Big-endian row id so lexicographic key order equals insertion order.
@@ -2613,7 +2757,7 @@ impl Engine {
         match self.store.get(&key)? {
             None => Ok(0),
             Some(sealed) => {
-                let plain = table_key.open(&sealed, &key)?;
+                let plain = self.open_record(table_key, &key, &sealed)?;
                 let bytes: [u8; 8] = plain
                     .as_slice()
                     .try_into()
@@ -2623,10 +2767,15 @@ impl Engine {
         }
     }
 
-    fn add_seq(&self, batch: &mut Batch, table: &str, table_key: &CipherKey, next: u64) {
+    fn add_seq(
+        &self,
+        batch: &mut Batch,
+        table: &str,
+        table_key: &CipherKey,
+        next: u64,
+    ) -> Result<()> {
         let key = self.seq_key(table);
-        let sealed = table_key.seal(&next.to_le_bytes(), &key);
-        batch.put(&key, &sealed);
+        self.seal_record(batch, table_key, &key, &next.to_le_bytes())
     }
 
     /// Commit a statement's writes together with its audit-chain entry —
@@ -2665,11 +2814,13 @@ impl Engine {
 
         let mut entry_key = AUDIT_PREFIX.to_vec();
         entry_key.extend_from_slice(&seq.to_be_bytes());
-        batch.put(&entry_key, &audit_key.seal(&entry.encode(), &entry_key));
+        self.seal_record(&mut batch, &audit_key, &entry_key, &entry.encode())?;
 
+        let commitment = self.generation_commitment(&batch)?;
         let mut head = seq.wrapping_add(1).to_le_bytes().to_vec();
         head.extend_from_slice(&root);
-        batch.put(AUDIT_HEAD_KEY, &audit_key.seal(&head, AUDIT_HEAD_KEY));
+        head.extend_from_slice(&commitment);
+        self.seal_record(&mut batch, &audit_key, AUDIT_HEAD_KEY, &head)?;
 
         self.store.commit(batch)?;
         self.audit_head = (seq + 1, root);
@@ -3349,6 +3500,110 @@ fn encode_keyparams(kdf: KdfParams, salt: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Upper bounds accepted when opening a database. They sit above the
+/// recommended parameters and stop a tampered keyparams record from
+/// forcing an unbounded Argon2 or PBKDF2 computation.
+const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
+const MAX_ARGON2_MEMORY_KIB: u32 = 1_048_576; // 1 GiB
+const MAX_ARGON2_PASSES: u32 = 16;
+const MAX_ARGON2_LANES: u32 = 16;
+
+fn generation_key(object_key: &[u8]) -> Vec<u8> {
+    let mut key = GEN_PREFIX.to_vec();
+    key.extend_from_slice(object_key);
+    key
+}
+
+fn aad_with_generation(object_key: &[u8], generation: u64) -> Vec<u8> {
+    let mut aad = object_key.to_vec();
+    aad.extend_from_slice(&generation.to_le_bytes());
+    aad
+}
+
+fn open_generation(master: &MasterKey, gkey: &[u8], sealed: &[u8]) -> Result<u64> {
+    let plain = master
+        .derive_key("generation")
+        .open(sealed, gkey)
+        .map_err(|_| EngineError::Corrupt("bad generation record".into()))?;
+    let bytes: [u8; 8] = plain
+        .as_slice()
+        .try_into()
+        .map_err(|_| EngineError::Corrupt("bad generation record".into()))?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn read_generation(store: &Store, master: &MasterKey, object_key: &[u8]) -> Result<u64> {
+    let gkey = generation_key(object_key);
+    match store.get(&gkey)? {
+        None => Ok(0),
+        Some(sealed) => open_generation(master, &gkey, &sealed),
+    }
+}
+
+fn open_with_generation(
+    store: &Store,
+    master: &MasterKey,
+    cipher: &CipherKey,
+    object_key: &[u8],
+    sealed: &[u8],
+) -> Result<Vec<u8>> {
+    let generation = read_generation(store, master, object_key)?;
+    if generation == 0 {
+        return Err(EngineError::Corrupt(
+            "sealed object has no generation".into(),
+        ));
+    }
+    cipher
+        .open(sealed, &aad_with_generation(object_key, generation))
+        .map_err(EngineError::from)
+}
+
+fn put_generated(
+    store: &mut Store,
+    master: &MasterKey,
+    cipher: &CipherKey,
+    object_key: &[u8],
+    plain: &[u8],
+) -> Result<()> {
+    let next = read_generation(store, master, object_key)?.saturating_add(1);
+    let sealed = cipher.seal(plain, &aad_with_generation(object_key, next));
+    store.put(object_key, &sealed)?;
+    let gkey = generation_key(object_key);
+    let gsealed = master
+        .derive_key("generation")
+        .seal(&next.to_le_bytes(), &gkey);
+    store.put(&gkey, &gsealed)?;
+    Ok(())
+}
+
+fn check_kdf(kdf: KdfParams, salt: &[u8]) -> Result<()> {
+    if salt.len() != ciphra_crypto::SALT_LEN {
+        return Err(EngineError::Corrupt("bad keyparams salt".into()));
+    }
+    match kdf {
+        KdfParams::Pbkdf2 { iterations } => {
+            if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS {
+                return Err(EngineError::Corrupt("bad keyparams work factor".into()));
+            }
+        }
+        KdfParams::Argon2id {
+            memory_kib,
+            passes,
+            lanes,
+        } => {
+            if passes == 0
+                || lanes == 0
+                || passes > MAX_ARGON2_PASSES
+                || lanes > MAX_ARGON2_LANES
+                || memory_kib > MAX_ARGON2_MEMORY_KIB
+            {
+                return Err(EngineError::Corrupt("bad keyparams work factor".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Parse a keyparams file, v1 (PBKDF2 implied) or v2 (KDF recorded).
 fn read_keyparams(contents: &[u8]) -> Result<(KdfParams, Vec<u8>)> {
     let corrupt = || EngineError::Corrupt(format!("bad {KEYPARAMS_FILE} file"));
@@ -3361,10 +3616,9 @@ fn read_keyparams(contents: &[u8]) -> Result<(KdfParams, Vec<u8>)> {
             return Err(corrupt());
         }
         let iterations = u32::from_le_bytes(rest[..4].try_into().unwrap());
-        if iterations == 0 {
-            return Err(corrupt());
-        }
-        return Ok((KdfParams::Pbkdf2 { iterations }, rest[4..].to_vec()));
+        let salt = rest[4..].to_vec();
+        check_kdf(KdfParams::Pbkdf2 { iterations }, &salt)?;
+        return Ok((KdfParams::Pbkdf2 { iterations }, salt));
     }
     if magic != KEYPARAMS_MAGIC_V2 || rest.is_empty() {
         return Err(corrupt());
@@ -3376,10 +3630,10 @@ fn read_keyparams(contents: &[u8]) -> Result<(KdfParams, Vec<u8>)> {
                 return Err(corrupt());
             }
             let iterations = u32::from_le_bytes(rest[..4].try_into().unwrap());
-            if iterations == 0 {
-                return Err(corrupt());
-            }
-            Ok((KdfParams::Pbkdf2 { iterations }, rest[4..].to_vec()))
+            let salt = rest[4..].to_vec();
+            let kdf = KdfParams::Pbkdf2 { iterations };
+            check_kdf(kdf, &salt)?;
+            Ok((kdf, salt))
         }
         KDF_ARGON2ID => {
             if rest.len() < 12 + ciphra_crypto::SALT_LEN {
@@ -3388,17 +3642,14 @@ fn read_keyparams(contents: &[u8]) -> Result<(KdfParams, Vec<u8>)> {
             let memory_kib = u32::from_le_bytes(rest[..4].try_into().unwrap());
             let passes = u32::from_le_bytes(rest[4..8].try_into().unwrap());
             let lanes = u32::from_le_bytes(rest[8..12].try_into().unwrap());
-            if passes == 0 || lanes == 0 {
-                return Err(corrupt());
-            }
-            Ok((
-                KdfParams::Argon2id {
-                    memory_kib,
-                    passes,
-                    lanes,
-                },
-                rest[12..].to_vec(),
-            ))
+            let salt = rest[12..].to_vec();
+            let kdf = KdfParams::Argon2id {
+                memory_kib,
+                passes,
+                lanes,
+            };
+            check_kdf(kdf, &salt)?;
+            Ok((kdf, salt))
         }
         _ => Err(corrupt()),
     }
@@ -3691,6 +3942,46 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(rows, vec![vec![int(3)]]);
+    }
+
+    #[test]
+    fn replayed_row_envelope_is_rejected() {
+        let dir = ciphra_testutil::tempdir();
+        {
+            let mut db = engine(dir.path());
+            db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+                .unwrap();
+            db.execute("INSERT INTO t VALUES (1, 'first')").unwrap();
+        }
+        let old = {
+            let raw = Storage::open(dir.path()).unwrap();
+            let (key, value) = raw
+                .scan_prefix(b"r\x00")
+                .next()
+                .map(|(k, v)| (k.to_vec(), v.to_vec()))
+                .expect("row");
+            (key, value)
+        };
+        {
+            let mut db = engine(dir.path());
+            db.execute("UPDATE t SET v = 'second' WHERE id = 1")
+                .unwrap();
+        }
+        {
+            let mut raw = Storage::open(dir.path()).unwrap();
+            raw.put(&old.0, &old.1).unwrap();
+        }
+        let mut db = engine(dir.path());
+        let err = db
+            .execute("SELECT v FROM t WHERE id = 1")
+            .expect_err("replayed envelope must not open");
+        let message = err.to_string();
+        assert!(
+            message.contains("decrypt")
+                || message.contains("generation")
+                || message.contains("audit"),
+            "unexpected error: {message}"
+        );
     }
 
     #[test]
@@ -4425,6 +4716,7 @@ mod tests {
             &addr,
             "remote-pass",
             Some(server_public),
+            None,
             KdfParams::Pbkdf2 { iterations: 2 },
         )
         .unwrap();
@@ -4444,6 +4736,7 @@ mod tests {
             &addr,
             "remote-pass",
             Some(server_public),
+            None,
             KdfParams::Pbkdf2 { iterations: 2 },
         )
         .unwrap();
@@ -4452,6 +4745,7 @@ mod tests {
             &addr,
             "wrong",
             Some(server_public),
+            None,
             KdfParams::Pbkdf2 { iterations: 2 },
         )
         .err()
@@ -4476,6 +4770,7 @@ mod tests {
             &addr,
             "remote-pass",
             Some(server_public),
+            None,
             KdfParams::Pbkdf2 { iterations: 2 },
         )
         .unwrap();
@@ -4944,8 +5239,9 @@ mod tests {
             assert_eq!(keys.len(), 4);
             raw.delete(&keys[1]).unwrap();
         }
-        let db = engine(dir.path());
-        let err = db.audit_verify().expect_err("tampered chain must fail");
+        let err = Engine::open_with_iterations(dir.path(), "test-passphrase", 2)
+            .err()
+            .expect("tampered chain must fail open");
         assert!(matches!(err, EngineError::Audit(_)), "got {err:?}");
     }
 
@@ -5049,6 +5345,28 @@ mod tests {
         let mut db = engine(dir.path());
         assert_eq!(rows_of(db.execute("SELECT * FROM t").unwrap()).len(), 1);
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn oversized_kdf_parameters_are_rejected() {
+        let dir = ciphra_testutil::tempdir();
+        {
+            let mut db = engine(dir.path());
+            db.execute("CREATE TABLE t (a INT)").unwrap();
+        }
+        let mut raw = Storage::open(dir.path()).unwrap();
+        let mut record = b"CIPHRA\x00\x02".to_vec();
+        record.push(2); // Argon2id
+        record.extend_from_slice(&(MAX_ARGON2_MEMORY_KIB + 1).to_le_bytes());
+        record.extend_from_slice(&2u32.to_le_bytes());
+        record.extend_from_slice(&1u32.to_le_bytes());
+        record.extend_from_slice(&[7u8; 16]);
+        raw.put(KEYPARAMS_KEY, &record).unwrap();
+        drop(raw);
+        let err = Engine::open_with_iterations(dir.path(), "test-passphrase", 2)
+            .err()
+            .expect("oversized Argon2 memory must be rejected");
+        assert!(matches!(err, EngineError::Corrupt(_)), "got {err:?}");
     }
 
     #[test]
@@ -5210,14 +5528,18 @@ mod tests {
         // Capture labels that a search at the current counter would use
         // by scanning SSE keys after the query; a later insert of the
         // same keyword must add a label that was not present before.
+        drop(db);
         let before: Vec<Vec<u8>> = walk_keys(dir.path());
+        let mut db = engine(dir.path());
         db.execute("INSERT INTO t VALUES (3, 'a@x')").unwrap();
+        drop(db);
         let after: Vec<Vec<u8>> = walk_keys(dir.path());
         let new_keys: Vec<_> = after.iter().filter(|k| !before.contains(k)).collect();
         assert!(
             new_keys.iter().any(|k| k.starts_with(b"f\x00")),
             "new insert must write a fresh SSE label"
         );
+        let mut db = engine(dir.path());
         assert_eq!(
             rows_of(
                 db.execute("SELECT id FROM t WHERE email = 'a@x' ORDER BY id")
@@ -5246,13 +5568,14 @@ mod tests {
         );
         // 3 matching rows pad to 4.
         assert_eq!(db.last_volume_padded_len(), 4);
+        db.verify_last_completeness().unwrap();
+        drop(db);
 
         let mut tokens = ore_tokens(dir.path());
         assert_eq!(tokens.len(), 3);
         tokens.sort();
         tokens.dedup();
         assert_eq!(tokens.len(), 3, "FH-ORE tokens must be unique");
-        db.verify_last_completeness().unwrap();
     }
 
     #[test]

@@ -908,6 +908,28 @@ mod tests {
     }
 
     #[test]
+    fn acvp_keygen_and_sign_match_nist_vectors() {
+        fn field<'a>(blob: &'a str, name: &str) -> &'a str {
+            blob.lines()
+                .find_map(|line| line.strip_prefix(&format!("{name}=")))
+                .unwrap_or_else(|| panic!("missing {name}"))
+        }
+        let keygen = include_str!("../tests/vectors/mldsa65-keygen.txt");
+        let seed: [u8; SEED_LEN] = crate::test_util::hex(field(keygen, "seed"))
+            .try_into()
+            .unwrap();
+        let (pk, sk) = keypair_from_seed(&seed);
+        assert_eq!(pk, crate::test_util::hex(field(keygen, "pk")));
+        assert_eq!(sk, crate::test_util::hex(field(keygen, "sk")));
+
+        let siggen = include_str!("../tests/vectors/mldsa65-siggen.txt");
+        let sk = crate::test_util::hex(field(siggen, "sk"));
+        let message = crate::test_util::hex(field(siggen, "message"));
+        let signature = sign(&sk, &message);
+        assert_eq!(signature, crate::test_util::hex(field(siggen, "signature")));
+    }
+
+    #[test]
     fn rejects_tampering() {
         let seed = [42u8; SEED_LEN];
         let (pk, sk) = keypair_from_seed(&seed);

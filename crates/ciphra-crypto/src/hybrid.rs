@@ -107,12 +107,12 @@ pub fn client_finish(
     state: &ClientState,
     hello: &ServerHello,
     server_static_public: &[u8; 32],
-) -> [u8; 32] {
+) -> Option<[u8; 32]> {
     let e = XSecret::from_bytes(state.e_secret);
-    let dh_e = e.diffie_hellman(&hello.e_s);
-    let dh_s = e.diffie_hellman(server_static_public);
+    let dh_e = e.diffie_hellman(&hello.e_s)?;
+    let dh_s = e.diffie_hellman(server_static_public)?;
     let ss_pq = ml_kem::decapsulate(&state.dk, &hello.ct);
-    derive_key(
+    Some(derive_key(
         &dh_e,
         &dh_s,
         &ss_pq,
@@ -120,22 +120,35 @@ pub fn client_finish(
         &state.ek,
         &hello.e_s,
         &hello.ct,
-    )
+        server_static_public,
+    ))
 }
 
 /// Server side: consume the client hello, return the reply and the key.
-pub fn server_respond(identity: &ServerIdentity, hello: &ClientHello) -> (ServerHello, [u8; 32]) {
+pub fn server_respond(
+    identity: &ServerIdentity,
+    hello: &ClientHello,
+) -> Option<(ServerHello, [u8; 32])> {
     let e_secret = random_bytes();
     let e = XSecret::from_bytes(e_secret);
     let e_public = e.public_key();
 
-    let dh_e = e.diffie_hellman(&hello.e_c);
+    let dh_e = e.diffie_hellman(&hello.e_c)?;
     let static_secret = XSecret::from_bytes(identity.secret);
-    let dh_s = static_secret.diffie_hellman(&hello.e_c);
-    let (ct, ss_pq) = ml_kem::encapsulate(&hello.ek);
+    let dh_s = static_secret.diffie_hellman(&hello.e_c)?;
+    let (ct, ss_pq) = ml_kem::encapsulate(&hello.ek)?;
 
-    let key = derive_key(&dh_e, &dh_s, &ss_pq, &hello.e_c, &hello.ek, &e_public, &ct);
-    (ServerHello { e_s: e_public, ct }, key)
+    let key = derive_key(
+        &dh_e,
+        &dh_s,
+        &ss_pq,
+        &hello.e_c,
+        &hello.ek,
+        &e_public,
+        &ct,
+        &identity.public,
+    );
+    Some((ServerHello { e_s: e_public, ct }, key))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -147,17 +160,19 @@ fn derive_key(
     ek: &[u8],
     e_s: &[u8; 32],
     ct: &[u8],
+    server_static_public: &[u8; 32],
 ) -> [u8; 32] {
     let mut sponge = Keccak::sha3_256();
-    sponge.absorb(b"ciphra/transport/v1");
+    sponge.absorb(b"ciphra/transport/v2");
     sponge.absorb(dh_e);
     sponge.absorb(dh_s);
     sponge.absorb(ss_pq);
-    // Transcript binding.
+    // Transcript binding, including the static key the client pins.
     sponge.absorb(e_c);
     sponge.absorb(ek);
     sponge.absorb(e_s);
     sponge.absorb(ct);
+    sponge.absorb(server_static_public);
     let mut key = [0u8; 32];
     sponge.squeeze(&mut key);
     key
@@ -236,8 +251,8 @@ mod tests {
     fn both_sides_derive_the_same_key() {
         let server = ServerIdentity::generate();
         let (state, hello) = client_start();
-        let (reply, server_key) = server_respond(&server, &hello);
-        let client_key = client_finish(&state, &reply, &server.public);
+        let (reply, server_key) = server_respond(&server, &hello).unwrap();
+        let client_key = client_finish(&state, &reply, &server.public).unwrap();
         assert_eq!(client_key, server_key);
     }
 
@@ -249,8 +264,8 @@ mod tests {
         let server = ServerIdentity::generate();
         let impostor = ServerIdentity::generate();
         let (state, hello) = client_start();
-        let (reply, server_key) = server_respond(&server, &hello);
-        let mispinned = client_finish(&state, &reply, &impostor.public);
+        let (reply, server_key) = server_respond(&server, &hello).unwrap();
+        let mispinned = client_finish(&state, &reply, &impostor.public).unwrap();
         assert_ne!(mispinned, server_key);
     }
 

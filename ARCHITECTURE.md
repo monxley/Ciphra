@@ -12,18 +12,18 @@ live in [docs/adr/](docs/adr/).
 | `ciphra-crypto` | Primitives (SHA-256, HMAC, HKDF, PBKDF2, ChaCha20-Poly1305), key hierarchy | — |
 | `ciphra-sql` | Lexer, recursive-descent parser, AST | — |
 | `ciphra-engine` | Catalog, row codec, executor; the only place plaintext and ciphertext meet | storage, crypto, sql |
-| `ciphra-net` | Remote-storage protocol: blind server + client (ADR-0003) | storage |
-| `ciphra-server` | Server binary — stores sealed bytes, holds no keys | net, storage |
-| `ciphra` | CLI / REPL binary | engine |
+| `ciphra-net` | Remote-storage protocol: blind server + client (ADR-0003) | storage, crypto |
+| `ciphra-server` | Server binary — stores sealed bytes; holds only the transport identity | net, storage, crypto |
+| `ciphra` | CLI / REPL binary | engine, migrate |
 | `ciphra-ffi` | C ABI over the engine (`cdylib`/`staticlib`); the core language drivers link against | engine |
 | `ciphra-migrate` | Translate a MySQL (`mysqldump`) file into Ciphra-dialect SQL | — |
 | `ciphra-testutil` | Test-only temp-dir helper | — |
 
-`ciphra-server` deliberately cannot depend on `ciphra-crypto`: the
-server's blindness is enforced by the dependency graph, not by
-promises. The three foundation crates are deliberately independent
-of each other;
-`ciphra-engine` is the composition point. This keeps the trusted
+`ciphra-server` depends on `ciphra-crypto` only for the transport
+identity used by the handshake. It never receives the database
+passphrase and never derives a data key, so it cannot decrypt stored
+rows. The three foundation crates are deliberately independent of each
+other; `ciphra-engine` is the composition point. This keeps the trusted
 computing base explicit: anything that can see plaintext lives in
 `ciphra-engine` and `ciphra-crypto`.
 
@@ -132,7 +132,9 @@ location: an attacker who can edit the files cannot swap row 5 into row
 the tag check failing.
 
 What is sealed: every stored value — rows, table schemas (including
-the table name and column names), and row-id sequences.
+the table name and column names), and row-id sequences. Each sealed
+object is opened with an AAD of `storage key ∥ generation`, and the
+generation itself lives in a sealed sidecar.
 
 Nonces are 96-bit random per seal (from the kernel CSPRNG), so a table
 key is safe up to roughly the birthday bound — on the order of 2³² seals
@@ -189,24 +191,34 @@ mixed so the channel holds if *any* one primitive survives:
 - **ss_pq** — ML-KEM-768 (FIPS 203): post-quantum confidentiality,
   defeating harvest-now-decrypt-later.
 
-`channel_key = SHA3-256("ciphra/transport/v1" ∥ dh_e ∥ dh_s ∥ ss_pq ∥
-transcript)`; the transcript binds every handshake byte. Each direction
-then seals frames with ChaCha20-Poly1305 under its own subkey and a
-monotonic counter nonce, so reordering or replay fails authentication.
-The static transport key authenticates the server but **cannot decrypt
-stored data** — it is unrelated to the passphrase-derived data keys, so
-the server stays blind (ADR-0003).
+`channel_key = SHA3-256("ciphra/transport/v2" ∥ dh_e ∥ dh_s ∥ ss_pq ∥
+transcript ∥ server_static_public)`. An all-zero X25519 result or a
+non-canonical ML-KEM encapsulation key aborts the handshake. Each
+direction then seals frames with ChaCha20-Poly1305 under its own subkey
+and a monotonic counter nonce, so reordering or replay fails
+authentication. The static transport key authenticates the server but
+**cannot decrypt stored data** — it is unrelated to the
+passphrase-derived data keys, so the server stays blind (ADR-0003).
+
+When the server is started with an access token, the client must present
+that token after the handshake and before any storage opcode. Binding
+off loopback without a token is refused. The token is not a data key.
+
+Each sealed object has a generation stored in a separate sealed sidecar
+and included in the object's AAD. Replaying an older envelope of the
+same key fails to open. The audit head commits to the set of live
+generations, and opening a database recomputes that commitment.
+
+Remote mutations carry the storage epoch the client last observed. A
+stale epoch is rejected, so two clients cannot silently overwrite each
+other's commit.
 
 Honesty note on ML-KEM and ML-DSA: both are implemented from the clean
-FIPS 203 / FIPS 204 formulations and verified here for internal
-consistency — each NTT is checked against a schoolbook negacyclic
-convolution (pinning every zeta), the KEM round-trips with implicit
-rejection, and ML-DSA-65 keygen→sign→verify round-trips while a tampered
-message, signature or key is rejected (deterministic signing, so results
-are reproducible). This build has no network to pull the official ACVP
-known-answer vectors, so byte-exact cross-implementation interop is on
-the audit checklist, not yet claimed — but a wrong parameter, zeta,
-sampling or packing step fails the tests here.
+FIPS 203 / FIPS 204 formulations. Internal checks still pin the NTT
+against a schoolbook convolution. In addition, `cargo test` checks one
+NIST ACVP vector each for ML-KEM-768 keygen and encapsulation and for
+ML-DSA-65 keygen and deterministic signing. That is a sample, not the
+full ACVP set.
 
 ### Replication (log shipping)
 

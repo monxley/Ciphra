@@ -33,7 +33,8 @@ specifications and gated by official test vectors:
 | ChaCha20, Poly1305, AEAD | RFC 8439 | RFC 8439 |
 | SHA-3, SHAKE | FIPS 202 | NIST |
 | X25519 | RFC 7748 | RFC 7748 |
-| ML-KEM-768 | FIPS 203 | round-trip + NTT-vs-convolution (ACVP pending) |
+| ML-KEM-768 | FIPS 203 | ACVP keygen + encapsulation sample, plus round-trip |
+| ML-DSA-65 | FIPS 204 | ACVP keygen + deterministic sigGen sample |
 
 AEAD is ChaCha20-Poly1305 rather than AES-GCM deliberately: a plain
 software ChaCha20 has no secret-indexed memory accesses (add-rotate-xor

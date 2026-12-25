@@ -39,7 +39,8 @@ CiphraDb *ciphra_open(const char *data_dir, const char *passphrase,
  * server_key_hex pins the server's static transport key (64 hex chars);
  * pass NULL to trust on first use. Returns NULL on error with *out_err. */
 CiphraDb *ciphra_open_remote(const char *addr, const char *passphrase,
-                             const char *server_key_hex, char **out_err);
+                             const char *server_key_hex, const char *access_token,
+                             char **out_err);
 
 /* Execute one or more ';'-separated statements. On success returns a
  * heap-allocated JSON array of per-statement results (free with

@@ -179,8 +179,9 @@ cargo build --release
 Every database is sealed under a passphrase supplied through the
 `CIPHRA_PASSPHRASE` environment variable — it is never a command-line
 argument (that would leak it into shell history and the process table)
-and it never touches disk. Lose it and the data is unrecoverable; that
-is the point.
+and it never touches disk. The variable is required: Ciphra refuses to
+open or create a database when it is unset or empty. Lose the
+passphrase and the data is unrecoverable; that is the point.
 
 ```sh
 export CIPHRA_PASSPHRASE='correct horse battery staple'
@@ -290,8 +291,10 @@ the like are skipped. Review the printed notes after importing.
 
 ### Client / server (blind server)
 
-The server stores sealed bytes and holds no keys. Run it, then point a
-client at it — the engine, passphrase and all plaintext stay client-side.
+The server stores sealed bytes and holds no data keys. It keeps only
+its transport identity, which authenticates the handshake and cannot
+decrypt rows. Run it, then point a client at it — the engine,
+passphrase and all plaintext stay client-side.
 
 ```sh
 # 1. Start the server. It prints a transport key on first boot — pin it.
@@ -300,7 +303,8 @@ client at it — the engine, passphrase and all plaintext stay client-side.
 #     3af1…e09c
 
 # 2. Connect a client, pinning that key so the handshake is authenticated
-#    (X25519 + ML-KEM-768, forward-secret and post-quantum):
+#    (X25519 + ML-KEM-768, forward-secret and post-quantum).
+#    A server bound off loopback also requires --access-token.
 export CIPHRA_PASSPHRASE='correct horse battery staple'
 ./target/release/ciphra --remote 127.0.0.1:5077 --server-key 3af1…e09c
 ```

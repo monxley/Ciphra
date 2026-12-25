@@ -472,10 +472,34 @@ impl KeyPair {
 }
 
 /// Encapsulate to `ek`: returns `(ciphertext, shared_secret)`.
-pub fn encapsulate(ek: &[u8]) -> (Vec<u8>, [u8; 32]) {
+/// Returns `None` when `ek` is the wrong length or not a canonical
+/// encoding (FIPS 203 encapsulation-key check).
+pub fn encapsulate(ek: &[u8]) -> Option<(Vec<u8>, [u8; 32])> {
+    if !encapsulation_key_ok(ek) {
+        return None;
+    }
     let mut m = [0u8; 32];
     fill_random(&mut m);
-    encaps_internal(ek, &m)
+    Some(encaps_internal(ek, &m))
+}
+
+/// FIPS 203: decode the polynomial vector and require the re-encoding
+/// to match, which rejects coefficients that are not already in `0..q`.
+fn encapsulation_key_ok(ek: &[u8]) -> bool {
+    if ek.len() != EK_LEN {
+        return false;
+    }
+    for i in 0..K {
+        let slice = &ek[384 * i..384 * (i + 1)];
+        let poly = byte_decode(slice, 12);
+        if byte_encode(&poly, 12) != slice {
+            return false;
+        }
+        if poly.iter().any(|&coeff| coeff < 0 || coeff as i32 >= Q) {
+            return false;
+        }
+    }
+    true
 }
 
 fn encaps_internal(ek: &[u8], m: &[u8; 32]) -> (Vec<u8>, [u8; 32]) {
@@ -506,11 +530,22 @@ pub fn decapsulate(dk: &[u8], ct: &[u8]) -> [u8; 32] {
     let k_bar = j(&reject_input);
 
     let ct_prime = pke_encrypt(ek_pke, &m_prime, &r);
-    if ct == ct_prime.as_slice() {
+    if bytes_equal(ct, &ct_prime) {
         shared
     } else {
         k_bar
     }
+}
+
+fn bytes_equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[cfg(test)]
@@ -600,6 +635,43 @@ mod tests {
             assert_ne!(rejected, shared);
             assert_eq!(rejected, decapsulate(&kp.dk, &bad));
         }
+    }
+
+    #[test]
+    fn non_canonical_encapsulation_key_is_rejected() {
+        let kp = KeyPair::generate();
+        let mut bad = kp.ek.clone();
+        // 12-bit value 3329 == q is outside the canonical range.
+        bad[0] = 0x01;
+        bad[1] = 0x0d;
+        assert!(encapsulate(&bad).is_none());
+        assert!(encapsulate(&kp.ek).is_some());
+    }
+
+    #[test]
+    fn acvp_keygen_and_encap_match_nist_vectors() {
+        fn field<'a>(blob: &'a str, name: &str) -> &'a str {
+            blob.lines()
+                .find_map(|line| line.strip_prefix(&format!("{name}=")))
+                .unwrap_or_else(|| panic!("missing {name}"))
+        }
+        let keygen = include_str!("../tests/vectors/mlkem768-keygen.txt");
+        let d: [u8; 32] = crate::test_util::hex(field(keygen, "d"))
+            .try_into()
+            .unwrap();
+        let z: [u8; 32] = crate::test_util::hex(field(keygen, "z"))
+            .try_into()
+            .unwrap();
+        let kp = keygen_internal(&d, &z);
+        assert_eq!(kp.ek, crate::test_util::hex(field(keygen, "ek")));
+        assert_eq!(kp.dk, crate::test_util::hex(field(keygen, "dk")));
+
+        let encap = include_str!("../tests/vectors/mlkem768-encap.txt");
+        let ek = crate::test_util::hex(field(encap, "ek"));
+        let m: [u8; 32] = crate::test_util::hex(field(encap, "m")).try_into().unwrap();
+        let (ct, shared) = encaps_internal(&ek, &m);
+        assert_eq!(ct, crate::test_util::hex(field(encap, "c")));
+        assert_eq!(shared.to_vec(), crate::test_util::hex(field(encap, "k")));
     }
 
     #[test]

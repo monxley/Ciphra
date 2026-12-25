@@ -26,9 +26,10 @@ the query work*.
 
 B. The wire protocol is therefore a **storage protocol** (GET / SCAN /
 COMMIT / DUMP over length-prefixed frames), not a SQL protocol.
-`ciphra-net` implements both ends; `ciphra-server` is a ~100-line
-binary with no dependency on `ciphra-crypto` at all — it *cannot*
-decrypt, not merely *does not*.
+`ciphra-net` implements both ends. `ciphra-server` links
+`ciphra-crypto` only to hold the static transport identity for the
+handshake. It never receives the database passphrase and never derives
+a data key, so it *cannot* decrypt stored rows, not merely *does not*.
 
 Consequences of the placement:
 
@@ -38,13 +39,13 @@ Consequences of the placement:
   sealed bytes.
 - Key rotation stays a file-owner operation (it atomically swaps the
   WAL); a remote client is refused with a pointed error.
-- Transport security (and the planned ML-KEM post-quantum key
-  exchange) attaches at exactly this framing boundary. v1 is plain
-  TCP for loopback/trusted networks and says so honestly.
-- Concurrency story v1: the server serializes storage access with a
+- Transport security attaches at this framing boundary: a hybrid
+  X25519 + ML-KEM-768 handshake, then ChaCha20-Poly1305 frames.
+  Clients pin the server key with `--server-key`.
+- Concurrency story: the server serializes storage access with a
   mutex; multiple clients see committed state. Cross-client statement
-  atomicity holds (single-frame COMMIT); multi-statement transactions
-  remain on the roadmap.
+  atomicity holds (single-frame COMMIT). Multi-statement transactions
+  run in the client engine and flush as one COMMIT.
 
 ## Trade-offs accepted
 
