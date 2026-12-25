@@ -19,3 +19,4 @@ ciphra-net.workspace = true
 
 [dev-dependencies]
 ciphra-testutil.workspace = true
+ciphra-storage.workspace = true

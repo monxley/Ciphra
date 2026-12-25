@@ -156,9 +156,13 @@ catalog record, which is how `.tables` works.
 
 | Mechanism | Serves | On-disk leakage |
 |---|---|---|
-| Keyed value tags (PK + `CREATE INDEX`) | `WHERE col = x` | equality repetitions of the column (deterministic-encryption class) |
-| Sealed range index (`CREATE RANGE INDEX`) | `< <= > >= =` comparisons | **none about values or order** — only total blob size and update frequency |
+| Forward-private SSE (PK + `CREATE INDEX`) | `WHERE col = x` | keyword equality of inserts; past search tokens do not match future labels |
+| Sealed range blob + FH-ORE tokens | `< <= > >= =` comparisons | blob size; ORE bucket occupancy (equal-frequency) and randomized tokens |
 | Full scan (always available) | everything else | none |
+
+Legacy deterministic value tags remain readable for databases written
+before forward-private SSE. New writes use keyed BLAKE3 labels derived
+from a per-keyword counter.
 
 The sealed range index is one sorted `(value, row id)` list per column,
 kept entirely inside a single ciphertext. Because the ordering lives
@@ -325,23 +329,23 @@ z\x00<tag16><col>           sealed range-index blob (sorted values + row ids)
 \x00catalog\x00<tag16>      sealed schema (incl. the real table name)
 \x00seq\x00<tag16>          sealed next row id (u64)
 r\x00<tag16><id BE>         sealed row (big-endian id keeps key order = insert order)
-x\x00<tag16><col><vtag16><id BE>  sealed marker — equality-index entry
+x\x00<tag16><col><vtag16><id BE>  legacy DET equality-index entry
+f\x00<tag16><col><label16>      forward-private SSE equality entry
+c\x00<tag16><col><kwtag16>      sealed per-keyword SSE counter
+o\x00<tag16><col><token32>      frequency-hiding ORE range token
 ```
 
 `<tag16>` is the opaque table tag described above — no plaintext table
-names appear in keys. `<vtag16>` is the same construction applied to a
-column *value* (`HMAC(master-derived per-column key, encoded value)`),
-so `WHERE col = x` on an indexed column is a prefix scan that never
-materializes the value on disk. One format serves both index kinds: the
-PRIMARY KEY additionally enforces uniqueness (its value prefix may hold
-at most one entry), while `CREATE INDEX` columns are non-unique — the
-row id in the key distinguishes entries.
+names appear in keys. New equality indexes write a fresh BLAKE3 SSE
+label per insert; the per-keyword counter is sealed. Legacy `<vtag16>`
+DET entries remain readable. `WHERE col = x` never materializes the
+value on disk. PRIMARY KEY additionally enforces uniqueness.
 
-Leakage, stated plainly: a secondary index reveals *repetitions* of the
-indexed column across rows (like deterministic encryption) — that is
-why indexes are opt-in per column and never created silently. PK values
-are unique among live rows, so their tags repeat only across
-delete/re-insert cycles. `INSERT` validates a whole batch (types,
-arity, PK) before writing anything, and every statement commits as one
-atomic WAL record — rows, index entries and sequence together. Readers
-still treat a dangling index entry as absent, as defense in depth.
+Leakage, stated plainly: SSE still reveals which inserts share a
+keyword, but a search at counter `c` cannot be linked to a later insert
+at `c+1`. FH-ORE tokens are randomized, so equal range-indexed values
+do not share a ciphertext. Indexes stay opt-in per column and never
+created silently. `INSERT` validates a whole batch (types, arity, PK)
+before writing anything, and every statement commits as one atomic WAL
+record — rows, index entries and sequence together. Readers still treat
+a dangling index entry as absent, as defense in depth.

@@ -18,3 +18,7 @@ audited = ["ciphra-engine/audited"]
 [dependencies]
 ciphra-engine.workspace = true
 ciphra-migrate.workspace = true
+ciphra-storage.workspace = true
+
+[dev-dependencies]
+ciphra-testutil.workspace = true

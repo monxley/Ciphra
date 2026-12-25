@@ -87,8 +87,8 @@ impl Blake2b {
 
     fn compress(&mut self, block: &[u8; 128], last: bool) {
         let mut m = [0u64; 16];
-        for (word, chunk) in m.iter_mut().zip(block.chunks_exact(8)) {
-            *word = u64::from_le_bytes(chunk.try_into().unwrap());
+        for (word, chunk) in m.iter_mut().zip(block.as_chunks::<8>().0) {
+            *word = u64::from_le_bytes(*chunk);
         }
 
         let mut v = [0u64; 16];

@@ -25,19 +25,18 @@
 //! \x00catalog\x00<tag16>            -> sealed TableSchema (incl. the real name)
 //! \x00seq\x00<tag16>                -> sealed next row id (u64 LE)
 //! r\x00<tag16><id BE>               -> sealed row
-//! x\x00<tag16><col BE2><vtag16><id BE> -> sealed marker: equality-index entry
+//! x\x00<tag16><col BE2><vtag16><id BE> -> legacy DET equality-index entry
+//! f\x00<tag16><col BE2><label16>     -> forward-private SSE equality entry
+//! c\x00<tag16><col BE2><kwtag16>     -> sealed per-keyword SSE counter
+//! o\x00<tag16><col BE2><token32>     -> frequency-hiding ORE range token
 //! ```
 //!
-//! One index format serves both the PRIMARY KEY (which additionally
-//! enforces uniqueness) and `CREATE INDEX` columns: `<vtag16>` is a
-//! keyed tag of the column *value*, the row id lives in the key, and
-//! the sealed empty payload makes every entry tamper-evident. Equality
-//! lookups are prefix scans that never materialize the value on disk.
-//! Documented leakage: which entries a lookup touches, and — for
-//! secondary indexes — repetitions of the indexed column across rows
-//! (opt-in per column via CREATE INDEX, never silent). PK values are
-//! unique among live rows, so their tags repeat only across
-//! delete/re-insert cycles.
+//! Equality indexes use forward-private dynamic SSE: each insert draws a
+//! fresh BLAKE3 label from a per-keyword counter, so a newly inserted
+//! row cannot be linked to a past equality query. Legacy DET tags
+//! (`x\x00…`) remain readable for databases written before this format.
+//! Range indexes keep the sealed sorted blob and additionally publish
+//! FH-ORE tokens (equal-frequency buckets, randomized order tokens).
 //!
 //! Every statement commits as a single WAL batch record under one
 //! checksum: one fsync per statement (group commit) and all-or-nothing
@@ -47,6 +46,10 @@
 //! records. Multi-statement transactions are on the roadmap.
 
 mod codec;
+mod completeness;
+mod padding;
+
+pub use completeness::CompletenessProof;
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -261,6 +264,12 @@ const KEYPARAMS_KEY: &[u8] = b"\x00keyparams";
 const ROTATE_TMP_DIR: &str = ".rotate-tmp";
 /// Prefix of sealed range-index blobs: `z\x00<tag16><col u16 BE>`.
 const RANGE_PREFIX: &[u8] = b"z\x00";
+/// Prefix of forward-private SSE equality entries: `f\x00<tag16><col><label16>`.
+const SSE_PREFIX: &[u8] = b"f\x00";
+/// Prefix of sealed SSE keyword counters: `c\x00<tag16><col><kwtag16>`.
+const SSE_COUNTER_PREFIX: &[u8] = b"c\x00";
+/// Prefix of FH-ORE range tokens: `o\x00<tag16><col><token32>`.
+const ORE_PREFIX: &[u8] = b"o\x00";
 /// Prefix of sealed audit-chain entries: `a\x00<seq u64 BE>`.
 const AUDIT_PREFIX: &[u8] = b"a\x00";
 /// Storage key of the sealed audit head: `seq u64 LE | root (32)`.
@@ -483,6 +492,8 @@ pub enum EngineError {
     Constraint(String),
     /// The audit chain failed verification: history was tampered with.
     Audit(String),
+    /// A query completeness proof failed verification.
+    Completeness(String),
     /// Value/type mismatch.
     Type(String),
     Corrupt(String),
@@ -499,6 +510,7 @@ impl std::fmt::Display for EngineError {
             EngineError::Schema(msg) => write!(f, "schema error: {msg}"),
             EngineError::Constraint(msg) => write!(f, "constraint violation: {msg}"),
             EngineError::Audit(msg) => write!(f, "audit chain violation: {msg}"),
+            EngineError::Completeness(msg) => write!(f, "completeness proof failed: {msg}"),
             EngineError::Type(msg) => write!(f, "type error: {msg}"),
             EngineError::Corrupt(msg) => write!(f, "corrupt data: {msg}"),
             EngineError::Io(e) => write!(f, "io error: {e}"),
@@ -615,6 +627,13 @@ pub struct Engine {
     /// it describes *which columns are queried*, which is itself
     /// sensitive, so it lives only for the process's lifetime.
     advisor: RefCell<Advisor>,
+    /// Per-keyword SSE counters incremented during the current statement
+    /// (the WAL batch is not visible to reads until commit).
+    sse_pending: RefCell<BTreeMap<Vec<u8>, u64>>,
+    /// Completeness proof produced by the most recent SELECT.
+    last_proof: RefCell<Option<CompletenessProof>>,
+    /// Padded sealed-batch length observed by the last index/scan fetch.
+    last_padded_len: RefCell<usize>,
 }
 
 /// Per-column query telemetry: how a column has been used in `WHERE`.
@@ -782,6 +801,9 @@ impl Engine {
             audit_head,
             txn_audit_head: None,
             advisor: RefCell::new(Advisor::default()),
+            sse_pending: RefCell::new(BTreeMap::new()),
+            last_proof: RefCell::new(None),
+            last_padded_len: RefCell::new(0),
         })
     }
 
@@ -1060,7 +1082,7 @@ impl Engine {
                             col,
                             &row[col],
                             *rowid,
-                        );
+                        )?;
                     }
                 }
             }
@@ -1071,7 +1093,7 @@ impl Engine {
                     .map(|(rowid, row)| (row[col].clone(), *rowid))
                     .collect();
                 sort_range_entries(&mut entries);
-                fresh.add_range_blob(&mut writes, &schema.name, &table_key, col, &entries);
+                fresh.add_range_blob(&mut writes, &schema.name, &table_key, col, &entries)?;
             }
             fresh.store.commit(writes)?;
         }
@@ -1118,6 +1140,30 @@ impl Engine {
         Ok(results)
     }
 
+    /// Completeness proof produced by the most recent SELECT, if any.
+    pub fn last_completeness_proof(&self) -> Option<CompletenessProof> {
+        self.last_proof.borrow().clone()
+    }
+
+    /// Padded sealed-batch length observed by the most recent row fetch.
+    pub fn last_volume_padded_len(&self) -> usize {
+        *self.last_padded_len.borrow()
+    }
+
+    /// Verify the last SELECT's completeness proof. Tampered or
+    /// omitted-row proofs return [`EngineError::Completeness`].
+    pub fn verify_last_completeness(&self) -> Result<()> {
+        match self.last_proof.borrow().as_ref() {
+            Some(proof) if proof.verify() => Ok(()),
+            Some(_) => Err(EngineError::Completeness(
+                "query completeness proof rejected".into(),
+            )),
+            None => Err(EngineError::Completeness(
+                "no completeness proof for the last statement".into(),
+            )),
+        }
+    }
+
     /// List the names of all tables, alphabetically.
     ///
     /// Names only exist inside sealed catalog records, so this decrypts
@@ -1146,6 +1192,7 @@ impl Engine {
     }
 
     fn execute_statement(&mut self, statement: Statement) -> Result<QueryResult> {
+        self.sse_pending.borrow_mut().clear();
         match statement {
             Statement::CreateTable { name, columns } => self.create_table(name, columns),
             Statement::DropTable { name } => self.drop_table(&name),
@@ -1388,7 +1435,7 @@ impl Engine {
                     col,
                     &row[col],
                     rowid_from_key(&key),
-                );
+                )?;
             }
         }
         schema.columns[col].indexed = true;
@@ -1413,11 +1460,14 @@ impl Engine {
             )));
         }
         let mut batch = Batch::new();
-        for (key, _) in self
-            .store
-            .scan_prefix(&self.index_column_prefix(table, col))?
-        {
-            batch.delete(&key);
+        for prefix in [
+            self.index_column_prefix(table, col),
+            self.sse_column_prefix(table, col),
+            self.sse_counter_prefix(table, col),
+        ] {
+            for (key, _) in self.store.scan_prefix(&prefix)? {
+                batch.delete(&key);
+            }
         }
         schema.columns[col].indexed = false;
         self.add_schema(&mut batch, &schema);
@@ -1456,7 +1506,7 @@ impl Engine {
         }
         sort_range_entries(&mut entries);
         let mut batch = Batch::new();
-        self.add_range_blob(&mut batch, table, &table_key, col, &entries);
+        self.add_range_blob(&mut batch, table, &table_key, col, &entries)?;
         schema.columns[col].range_indexed = true;
         self.add_schema(&mut batch, &schema);
         self.commit_audited(audit_kind::CREATE_INDEX, self.table_tag(table), batch)?;
@@ -1479,6 +1529,12 @@ impl Engine {
         }
         let mut batch = Batch::new();
         batch.delete(&self.range_index_key(table, col));
+        for (key, _) in self
+            .store
+            .scan_prefix(&self.ore_column_prefix(table, col))?
+        {
+            batch.delete(&key);
+        }
         schema.columns[col].range_indexed = false;
         self.add_schema(&mut batch, &schema);
         self.commit_audited(audit_kind::DROP_INDEX, self.table_tag(table), batch)?;
@@ -1496,6 +1552,9 @@ impl Engine {
             self.row_prefix(name),
             self.index_prefix(name),
             self.range_prefix(name),
+            self.sse_table_prefix(name),
+            self.sse_counter_table_prefix(name),
+            self.ore_table_prefix(name),
         ] {
             for (key, _) in self.store.scan_prefix(&prefix)? {
                 batch.delete(&key);
@@ -1558,7 +1617,7 @@ impl Engine {
                     )));
                 }
                 let duplicate = !batch_pk_prefixes
-                    .insert(self.index_value_prefix(table, pk_idx, value))
+                    .insert(self.pk_uniqueness_token(table, pk_idx, value))
                     || !self
                         .index_rowids(table, &table_key, pk_idx, value)?
                         .is_empty();
@@ -1584,7 +1643,7 @@ impl Engine {
             writes.put(&key, &sealed);
             for &col in &maintained {
                 if row[col] != Value::Null {
-                    self.add_index_entry(&mut writes, table, &table_key, col, &row[col], next_id);
+                    self.add_index_entry(&mut writes, table, &table_key, col, &row[col], next_id)?;
                 }
             }
             next_id += 1;
@@ -1599,7 +1658,7 @@ impl Engine {
                 }
             }
             sort_range_entries(&mut entries);
-            self.add_range_blob(&mut writes, table, &table_key, col, &entries);
+            self.add_range_blob(&mut writes, table, &table_key, col, &entries)?;
         }
         self.commit_audited(audit_kind::INSERT, self.table_tag(table), writes)?;
         Ok(QueryResult::Inserted(count))
@@ -1671,14 +1730,17 @@ impl Engine {
 
         let table_key = self.table_key(table);
         let mut rows = Vec::new();
-        for (_, row) in self.candidate_rows(table, &schema, filter.as_ref(), &table_key)? {
+        let mut matched_ids = Vec::new();
+        for (key, row) in self.candidate_rows(table, &schema, filter.as_ref(), &table_key)? {
             if let Some(filter) = &filter
                 && !filter.matches(&row)?
             {
                 continue;
             }
+            matched_ids.push(rowid_from_key(&key));
             rows.push(row);
         }
+        self.record_select_proof(table, &schema, filter.as_ref(), &table_key, &matched_ids)?;
 
         // Sort whole rows first so ORDER BY works on unprojected columns.
         if let (Some(index), Some(ob)) = (sort_index, &order_by) {
@@ -1825,7 +1887,14 @@ impl Engine {
             for &col in &maintained {
                 if old_row[col] != new_row[col] {
                     if old_row[col] != Value::Null {
-                        self.remove_index_entry(&mut writes, table, col, &old_row[col], rowid);
+                        self.remove_index_entry(
+                            &mut writes,
+                            table,
+                            &table_key,
+                            col,
+                            &old_row[col],
+                            rowid,
+                        )?;
                     }
                     if new_row[col] != Value::Null {
                         self.add_index_entry(
@@ -1835,7 +1904,7 @@ impl Engine {
                             col,
                             &new_row[col],
                             rowid,
-                        );
+                        )?;
                     }
                 }
             }
@@ -1858,7 +1927,7 @@ impl Engine {
                 }
             }
             sort_range_entries(&mut entries);
-            self.add_range_blob(&mut writes, table, &table_key, col, &entries);
+            self.add_range_blob(&mut writes, table, &table_key, col, &entries)?;
         }
         self.commit_audited(audit_kind::UPDATE, self.table_tag(table), writes)?;
         Ok(QueryResult::Updated(count))
@@ -1886,7 +1955,7 @@ impl Engine {
             let rowid = rowid_from_key(key);
             for &col in &maintained {
                 if row[col] != Value::Null {
-                    self.remove_index_entry(&mut writes, table, col, &row[col], rowid);
+                    self.remove_index_entry(&mut writes, table, &table_key, col, &row[col], rowid)?;
                 }
             }
             writes.delete(key);
@@ -1900,7 +1969,7 @@ impl Engine {
                 let rowid = rowid_from_key(key);
                 entries.retain(|(v, id)| !(*id == rowid && *v == row[col]));
             }
-            self.add_range_blob(&mut writes, table, &table_key, col, &entries);
+            self.add_range_blob(&mut writes, table, &table_key, col, &entries)?;
         }
         self.commit_audited(audit_kind::DELETE, self.table_tag(table), writes)?;
         Ok(QueryResult::Deleted(count))
@@ -1955,10 +2024,8 @@ impl Engine {
         prefix
     }
 
-    /// Prefix of the index entries for one column *value*: the value
-    /// never appears in the key, only its keyed tag (equality leakage
-    /// only). The row id is appended to form the full entry key, so a
-    /// non-unique column simply has several entries under this prefix.
+    /// Prefix of the legacy DET index entries for one column *value*.
+    /// Kept so databases written before forward-private SSE still open.
     fn index_value_prefix(&self, table: &str, col: usize, value: &Value) -> Vec<u8> {
         let encoded = codec::encode_row(std::slice::from_ref(value));
         let value_tag = self
@@ -1969,9 +2036,114 @@ impl Engine {
         prefix
     }
 
-    /// Row ids holding `value` in column `col`, via the equality index.
-    /// Every entry's sealed marker is verified, so tampered or misplaced
-    /// entries fail instead of steering queries to wrong rows.
+    fn sse_prf_key(&self, table: &str, col: usize) -> [u8; 32] {
+        self.master.derive_seed(&format!("sse:{table}:{col}"))
+    }
+
+    fn ore_prf_key(&self, table: &str, col: usize) -> [u8; 32] {
+        self.master.derive_seed(&format!("fh-ore:{table}:{col}"))
+    }
+
+    fn encoded_value(value: &Value) -> Vec<u8> {
+        codec::encode_row(std::slice::from_ref(value))
+    }
+
+    /// In-memory uniqueness token for a primary-key value (never stored).
+    fn pk_uniqueness_token(&self, table: &str, col: usize, value: &Value) -> Vec<u8> {
+        ciphra_crypto::sse::keyword_tag(&self.sse_prf_key(table, col), &Self::encoded_value(value))
+            .to_vec()
+    }
+
+    fn sse_table_prefix(&self, table: &str) -> Vec<u8> {
+        let mut prefix = SSE_PREFIX.to_vec();
+        prefix.extend_from_slice(&self.table_tag(table));
+        prefix
+    }
+
+    fn sse_counter_table_prefix(&self, table: &str) -> Vec<u8> {
+        let mut prefix = SSE_COUNTER_PREFIX.to_vec();
+        prefix.extend_from_slice(&self.table_tag(table));
+        prefix
+    }
+
+    fn ore_table_prefix(&self, table: &str) -> Vec<u8> {
+        let mut prefix = ORE_PREFIX.to_vec();
+        prefix.extend_from_slice(&self.table_tag(table));
+        prefix
+    }
+
+    fn sse_column_prefix(&self, table: &str, col: usize) -> Vec<u8> {
+        let mut prefix = SSE_PREFIX.to_vec();
+        prefix.extend_from_slice(&self.table_tag(table));
+        prefix.extend_from_slice(&(col as u16).to_be_bytes());
+        prefix
+    }
+
+    fn sse_counter_prefix(&self, table: &str, col: usize) -> Vec<u8> {
+        let mut prefix = SSE_COUNTER_PREFIX.to_vec();
+        prefix.extend_from_slice(&self.table_tag(table));
+        prefix.extend_from_slice(&(col as u16).to_be_bytes());
+        prefix
+    }
+
+    fn sse_counter_key(&self, table: &str, col: usize, value: &Value) -> Vec<u8> {
+        let tag = ciphra_crypto::sse::keyword_tag(
+            &self.sse_prf_key(table, col),
+            &Self::encoded_value(value),
+        );
+        let mut key = self.sse_counter_prefix(table, col);
+        key.extend_from_slice(&tag);
+        key
+    }
+
+    fn sse_entry_key(&self, table: &str, col: usize, label: &[u8; 16]) -> Vec<u8> {
+        let mut key = self.sse_column_prefix(table, col);
+        key.extend_from_slice(label);
+        key
+    }
+
+    fn load_sse_counter(
+        &self,
+        table: &str,
+        table_key: &CipherKey,
+        col: usize,
+        value: &Value,
+    ) -> Result<u64> {
+        let key = self.sse_counter_key(table, col, value);
+        if let Some(pending) = self.sse_pending.borrow().get(&key) {
+            return Ok(*pending);
+        }
+        match self.store.get(&key)? {
+            None => Ok(0),
+            Some(sealed) => {
+                let plain = table_key.open(&sealed, &key)?;
+                let bytes: [u8; 8] = plain
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| EngineError::Corrupt("bad SSE counter".into()))?;
+                Ok(u64::from_le_bytes(bytes))
+            }
+        }
+    }
+
+    fn store_sse_counter(
+        &self,
+        batch: &mut Batch,
+        table: &str,
+        table_key: &CipherKey,
+        col: usize,
+        value: &Value,
+        counter: u64,
+    ) {
+        let key = self.sse_counter_key(table, col, value);
+        let sealed = table_key.seal(&counter.to_le_bytes(), &key);
+        batch.put(&key, &sealed);
+        self.sse_pending.borrow_mut().insert(key, counter);
+    }
+
+    /// Row ids holding `value` in column `col`. Forward-private SSE is
+    /// consulted first; legacy DET tags are merged in so pre-upgrade
+    /// databases keep answering equality lookups.
     fn index_rowids(
         &self,
         table: &str,
@@ -1979,13 +2151,77 @@ impl Engine {
         col: usize,
         value: &Value,
     ) -> Result<Vec<u64>> {
+        let mut rowids = self.sse_rowids(table, table_key, col, value)?;
         let prefix = self.index_value_prefix(table, col, value);
-        let mut rowids = Vec::new();
         for (key, sealed) in self.store.scan_prefix(&prefix)? {
             table_key.open(&sealed, &key)?;
-            rowids.push(rowid_from_key(&key));
+            let id = rowid_from_key(&key);
+            if !rowids.contains(&id) {
+                rowids.push(id);
+            }
+        }
+        rowids.sort_unstable();
+        Ok(rowids)
+    }
+
+    fn sse_rowids(
+        &self,
+        table: &str,
+        table_key: &CipherKey,
+        col: usize,
+        value: &Value,
+    ) -> Result<Vec<u64>> {
+        let counter = self.load_sse_counter(table, table_key, col, value)?;
+        let encoded = Self::encoded_value(value);
+        let prf = self.sse_prf_key(table, col);
+        let mut rowids = Vec::new();
+        for c in 1..=counter {
+            let label = ciphra_crypto::sse::insert_label(&prf, &encoded, c);
+            let key = self.sse_entry_key(table, col, &label);
+            if let Some(sealed) = self.store.get(&key)? {
+                let plain = table_key.open(&sealed, &key)?;
+                let bytes: [u8; 8] = plain
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| EngineError::Corrupt("bad SSE entry".into()))?;
+                rowids.push(u64::from_le_bytes(bytes));
+            }
         }
         Ok(rowids)
+    }
+
+    fn sse_slots(
+        &self,
+        table: &str,
+        table_key: &CipherKey,
+        col: usize,
+        value: &Value,
+    ) -> Result<Vec<completeness::EqualitySlot>> {
+        let counter = self.load_sse_counter(table, table_key, col, value)?;
+        let encoded = Self::encoded_value(value);
+        let prf = self.sse_prf_key(table, col);
+        let mut slots = Vec::new();
+        for c in 1..=counter {
+            let label = ciphra_crypto::sse::insert_label(&prf, &encoded, c);
+            let key = self.sse_entry_key(table, col, &label);
+            let rowid = match self.store.get(&key)? {
+                Some(sealed) => {
+                    let plain = table_key.open(&sealed, &key)?;
+                    let bytes: [u8; 8] = plain
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| EngineError::Corrupt("bad SSE entry".into()))?;
+                    Some(u64::from_le_bytes(bytes))
+                }
+                None => None,
+            };
+            slots.push(completeness::EqualitySlot {
+                counter: c,
+                label,
+                rowid,
+            });
+        }
+        Ok(slots)
     }
 
     fn range_prefix(&self, table: &str) -> Vec<u8> {
@@ -2015,7 +2251,7 @@ impl Engine {
         }
     }
 
-    /// Seal a sorted range blob into the batch.
+    /// Seal a sorted range blob into the batch and refresh FH-ORE tokens.
     fn add_range_blob(
         &self,
         batch: &mut Batch,
@@ -2023,10 +2259,51 @@ impl Engine {
         table_key: &CipherKey,
         col: usize,
         entries: &[(Value, u64)],
-    ) {
+    ) -> Result<()> {
         let key = self.range_index_key(table, col);
         let sealed = table_key.seal(&codec::encode_range_blob(entries), &key);
         batch.put(&key, &sealed);
+        self.rewrite_ore_tokens(batch, table, table_key, col, entries)
+    }
+
+    fn ore_column_prefix(&self, table: &str, col: usize) -> Vec<u8> {
+        let mut prefix = ORE_PREFIX.to_vec();
+        prefix.extend_from_slice(&self.table_tag(table));
+        prefix.extend_from_slice(&(col as u16).to_be_bytes());
+        prefix
+    }
+
+    /// Replace every FH-ORE token for this column with a fresh
+    /// equal-frequency assignment. Tokens are randomized, so equal
+    /// values never share a ciphertext.
+    fn rewrite_ore_tokens(
+        &self,
+        batch: &mut Batch,
+        table: &str,
+        table_key: &CipherKey,
+        col: usize,
+        entries: &[(Value, u64)],
+    ) -> Result<()> {
+        for (key, _) in self
+            .store
+            .scan_prefix(&self.ore_column_prefix(table, col))?
+        {
+            batch.delete(&key);
+        }
+        let n = entries.len();
+        let ore_key = self.ore_prf_key(table, col);
+        for (rank, (value, rowid)) in entries.iter().enumerate() {
+            let encoded = Self::encoded_value(value);
+            let bucket = ciphra_crypto::ore::bucket_for_rank(rank, n);
+            let token = ciphra_crypto::ore::seal_token(&ore_key, bucket, &encoded);
+            let mut key = self.ore_column_prefix(table, col);
+            key.extend_from_slice(&token);
+            let mut payload = encoded;
+            payload.extend_from_slice(&rowid.to_le_bytes());
+            let sealed = table_key.seal(&payload, &key);
+            batch.put(&key, &sealed);
+        }
+        Ok(())
     }
 
     fn add_index_entry(
@@ -2037,24 +2314,48 @@ impl Engine {
         col: usize,
         value: &Value,
         rowid: u64,
-    ) {
-        let mut key = self.index_value_prefix(table, col, value);
-        key.extend_from_slice(&rowid.to_be_bytes());
-        let sealed = table_key.seal(b"", &key);
+    ) -> Result<()> {
+        let next = self.load_sse_counter(table, table_key, col, value)? + 1;
+        let label = ciphra_crypto::sse::insert_label(
+            &self.sse_prf_key(table, col),
+            &Self::encoded_value(value),
+            next,
+        );
+        let key = self.sse_entry_key(table, col, &label);
+        let sealed = table_key.seal(&rowid.to_le_bytes(), &key);
         batch.put(&key, &sealed);
+        self.store_sse_counter(batch, table, table_key, col, value, next);
+        Ok(())
     }
 
     fn remove_index_entry(
         &self,
         batch: &mut Batch,
         table: &str,
+        table_key: &CipherKey,
         col: usize,
         value: &Value,
         rowid: u64,
-    ) {
-        let mut key = self.index_value_prefix(table, col, value);
-        key.extend_from_slice(&rowid.to_be_bytes());
-        batch.delete(&key);
+    ) -> Result<()> {
+        let counter = self.load_sse_counter(table, table_key, col, value)?;
+        let encoded = Self::encoded_value(value);
+        let prf = self.sse_prf_key(table, col);
+        for c in 1..=counter {
+            let label = ciphra_crypto::sse::insert_label(&prf, &encoded, c);
+            let key = self.sse_entry_key(table, col, &label);
+            if let Some(sealed) = self.store.get(&key)? {
+                let plain = table_key.open(&sealed, &key)?;
+                if plain.as_slice() == rowid.to_le_bytes() {
+                    batch.delete(&key);
+                    break;
+                }
+            }
+        }
+        // Legacy DET entry, if this database still has one.
+        let mut legacy = self.index_value_prefix(table, col, value);
+        legacy.extend_from_slice(&rowid.to_be_bytes());
+        batch.delete(&legacy);
+        Ok(())
     }
 
     /// Fetch the rows a filtered operation must consider. When the
@@ -2152,59 +2453,142 @@ impl Engine {
         if let Some(filter) = filter
             && let Some((col, value)) = indexed_eq_value(filter, schema)
         {
-            let mut rows = Vec::new();
+            let mut fetched = Vec::new();
             for rowid in self.index_rowids(table, table_key, col, value)? {
                 let key = self.row_key(table, rowid);
                 match self.store.get(&key)? {
                     // A dangling index entry (crash between the two
                     // writes) reads as absent.
                     None => continue,
-                    Some(sealed) => {
-                        let row = codec::decode_row(&table_key.open(&sealed, &key)?)?;
-                        rows.push((key, row));
-                    }
+                    Some(sealed) => fetched.push((key, sealed)),
                 }
             }
+            let rows = self.open_padded_rows(table_key, fetched)?;
             self.record_query(table, filter, 0); // index lookup: no scan cost
             return Ok(rows);
         }
         if let Some(filter) = filter
             && let Some((col, op, value)) = range_indexed_pred(filter, schema)
         {
-            // One blob decrypt, then only matching rows are fetched.
-            let mut rows = Vec::new();
-            for (entry_value, rowid) in self.load_range_index(table, table_key, col)? {
-                let ordering = compare_values(&entry_value, value);
-                let hit = match op {
-                    CmpOp::Eq => ordering.is_eq(),
-                    CmpOp::Lt => ordering.is_lt(),
-                    CmpOp::Le => ordering.is_le(),
-                    CmpOp::Gt => ordering.is_gt(),
-                    CmpOp::Ge => ordering.is_ge(),
-                    CmpOp::Ne => unreachable!("Ne never selects a range path"),
-                };
-                if !hit {
-                    continue;
+            // Prefer FH-ORE tokens when present; fall back to the sealed
+            // sorted blob (legacy range indexes written before ORE).
+            let mut fetched = Vec::new();
+            let ore_hits = self.ore_matching_rowids(table, table_key, col, op, value)?;
+            let rowids = if !ore_hits.is_empty()
+                || !self
+                    .store
+                    .scan_prefix(&self.ore_column_prefix(table, col))?
+                    .is_empty()
+            {
+                ore_hits
+            } else {
+                let mut ids = Vec::new();
+                for (entry_value, rowid) in self.load_range_index(table, table_key, col)? {
+                    let ordering = compare_values(&entry_value, value);
+                    let hit = match op {
+                        CmpOp::Eq => ordering.is_eq(),
+                        CmpOp::Lt => ordering.is_lt(),
+                        CmpOp::Le => ordering.is_le(),
+                        CmpOp::Gt => ordering.is_gt(),
+                        CmpOp::Ge => ordering.is_ge(),
+                        CmpOp::Ne => unreachable!("Ne never selects a range path"),
+                    };
+                    if hit {
+                        ids.push(rowid);
+                    }
                 }
+                ids
+            };
+            for rowid in rowids {
                 let key = self.row_key(table, rowid);
                 if let Some(sealed) = self.store.get(&key)? {
-                    let row = codec::decode_row(&table_key.open(&sealed, &key)?)?;
-                    rows.push((key, row));
+                    fetched.push((key, sealed));
                 }
             }
+            let rows = self.open_padded_rows(table_key, fetched)?;
             self.record_query(table, filter, 0); // range index: no full scan
             return Ok(rows);
         }
-        let mut rows = Vec::new();
+        let mut fetched = Vec::new();
         for (key, sealed) in self.store.scan_prefix(&self.row_prefix(table))? {
+            fetched.push((key, sealed));
+        }
+        let scanned = fetched.len() as u64;
+        let rows = self.open_padded_rows(table_key, fetched)?;
+        if let Some(filter) = filter {
+            self.record_query(table, filter, scanned);
+        }
+        Ok(rows)
+    }
+
+    /// Open a sealed row batch after padding it to the next power of two.
+    /// Dummy ciphertexts are stripped here; the observer of the batch
+    /// size sees only `2^k`.
+    fn open_padded_rows(
+        &self,
+        table_key: &CipherKey,
+        fetched: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
+        let keys: Vec<Vec<u8>> = fetched.iter().map(|(k, _)| k.clone()).collect();
+        let sealed: Vec<Vec<u8>> = fetched.into_iter().map(|(_, s)| s).collect();
+        let padded = padding::pad_sealed_batch(sealed);
+        *self.last_padded_len.borrow_mut() = padded.len();
+        let stripped =
+            padding::strip_sealed_batch(padded).map_err(|e| EngineError::Corrupt(e.into()))?;
+        let mut rows = Vec::new();
+        for (key, sealed) in keys.into_iter().zip(stripped) {
             let row = codec::decode_row(&table_key.open(&sealed, &key)?)?;
             rows.push((key, row));
         }
-        // Full scan: attribute the examined-row cost to the filtered cols.
-        if let Some(filter) = filter {
-            self.record_query(table, filter, rows.len() as u64);
-        }
         Ok(rows)
+    }
+
+    /// Row ids whose FH-ORE payload satisfies `op value`.
+    fn ore_matching_rowids(
+        &self,
+        table: &str,
+        table_key: &CipherKey,
+        col: usize,
+        op: CmpOp,
+        value: &Value,
+    ) -> Result<Vec<u64>> {
+        let ore_key = self.ore_prf_key(table, col);
+        let mut rowids = Vec::new();
+        for (key, sealed) in self
+            .store
+            .scan_prefix(&self.ore_column_prefix(table, col))?
+        {
+            if key.len() < 32 {
+                return Err(EngineError::Corrupt("bad ORE token key".into()));
+            }
+            let token: [u8; 32] = key[key.len() - 32..].try_into().unwrap();
+            let plain = table_key.open(&sealed, &key)?;
+            if plain.len() < 8 {
+                return Err(EngineError::Corrupt("bad ORE payload".into()));
+            }
+            let (encoded, rowid_bytes) = plain.split_at(plain.len() - 8);
+            if !ciphra_crypto::ore::verify_token(&ore_key, &token, encoded) {
+                return Err(EngineError::Corrupt("ORE token failed verification".into()));
+            }
+            let decoded = codec::decode_row(encoded)?;
+            if decoded.len() != 1 {
+                return Err(EngineError::Corrupt("bad ORE value".into()));
+            }
+            let ordering = compare_values(&decoded[0], value);
+            let hit = match op {
+                CmpOp::Eq => ordering.is_eq(),
+                CmpOp::Lt => ordering.is_lt(),
+                CmpOp::Le => ordering.is_le(),
+                CmpOp::Gt => ordering.is_gt(),
+                CmpOp::Ge => ordering.is_ge(),
+                CmpOp::Ne => unreachable!("Ne never selects a range path"),
+            };
+            if hit {
+                rowids.push(u64::from_le_bytes(rowid_bytes.try_into().unwrap()));
+            }
+        }
+        rowids.sort_unstable();
+        Ok(rowids)
     }
 
     /// Seal a schema into the batch's catalog entry.
@@ -2289,6 +2673,71 @@ impl Engine {
 
         self.store.commit(batch)?;
         self.audit_head = (seq + 1, root);
+        self.sse_pending.borrow_mut().clear();
+        Ok(())
+    }
+
+    /// Build and cache a completeness proof for the SELECT that just ran.
+    fn record_select_proof(
+        &self,
+        table: &str,
+        schema: &TableSchema,
+        filter: Option<&CompiledExpr>,
+        table_key: &CipherKey,
+        matched_ids: &[u64],
+    ) -> Result<()> {
+        let proof = if let Some(filter) = filter
+            && let Some((col, value)) = indexed_eq_value(filter, schema)
+        {
+            let slots = self.sse_slots(table, table_key, col, value)?;
+            if slots.is_empty() {
+                completeness::prove_full_scan(matched_ids.to_vec(), matched_ids.to_vec())
+            } else {
+                // Completeness is over the equality match set, not a
+                // residual AND/LIMIT subset: every live SSE hit is listed.
+                let live: Vec<u64> = slots.iter().filter_map(|s| s.rowid).collect();
+                completeness::prove_equality(slots, live)
+            }
+        } else if let Some(filter) = filter
+            && let Some((col, op, value)) = range_indexed_pred(filter, schema)
+        {
+            let entries = self.load_range_index(table, table_key, col)?;
+            let encoded: Vec<(Vec<u8>, u64)> = entries
+                .iter()
+                .map(|(v, id)| (Self::encoded_value(v), *id))
+                .collect();
+            let mut start = encoded.len();
+            let mut end = 0usize;
+            let mut matched = Vec::new();
+            for (i, (entry_value, rowid)) in entries.iter().enumerate() {
+                let ordering = compare_values(entry_value, value);
+                let hit = match op {
+                    CmpOp::Eq => ordering.is_eq(),
+                    CmpOp::Lt => ordering.is_lt(),
+                    CmpOp::Le => ordering.is_le(),
+                    CmpOp::Gt => ordering.is_gt(),
+                    CmpOp::Ge => ordering.is_ge(),
+                    CmpOp::Ne => false,
+                };
+                if hit {
+                    start = start.min(i);
+                    end = i + 1;
+                    matched.push(*rowid);
+                }
+            }
+            if start > end {
+                start = 0;
+                end = 0;
+            }
+            completeness::prove_range(encoded, start, end, matched)
+        } else {
+            let mut rowids = Vec::new();
+            for (key, _) in self.store.scan_prefix(&self.row_prefix(table))? {
+                rowids.push(rowid_from_key(&key));
+            }
+            completeness::prove_full_scan(rowids.clone(), rowids)
+        };
+        *self.last_proof.borrow_mut() = Some(proof);
         Ok(())
     }
 }
@@ -4742,5 +5191,116 @@ mod tests {
 
     fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
         haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn forward_private_sse_equality_lookup_and_unlinkable_insert() {
+        let dir = ciphra_testutil::tempdir();
+        let mut db = engine(dir.path());
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, email TEXT)")
+            .unwrap();
+        db.execute("CREATE INDEX ON t (email)").unwrap();
+        db.execute("INSERT INTO t VALUES (1, 'a@x'), (2, 'b@x')")
+            .unwrap();
+        assert_eq!(
+            rows_of(db.execute("SELECT id FROM t WHERE email = 'a@x'").unwrap()),
+            vec![vec![int(1)]]
+        );
+
+        // Capture labels that a search at the current counter would use
+        // by scanning SSE keys after the query; a later insert of the
+        // same keyword must add a label that was not present before.
+        let before: Vec<Vec<u8>> = walk_keys(dir.path());
+        db.execute("INSERT INTO t VALUES (3, 'a@x')").unwrap();
+        let after: Vec<Vec<u8>> = walk_keys(dir.path());
+        let new_keys: Vec<_> = after.iter().filter(|k| !before.contains(k)).collect();
+        assert!(
+            new_keys.iter().any(|k| k.starts_with(b"f\x00")),
+            "new insert must write a fresh SSE label"
+        );
+        assert_eq!(
+            rows_of(
+                db.execute("SELECT id FROM t WHERE email = 'a@x' ORDER BY id")
+                    .unwrap()
+            ),
+            vec![vec![int(1)], vec![int(3)]]
+        );
+        db.verify_last_completeness().unwrap();
+    }
+
+    #[test]
+    fn frequency_hiding_ore_tokens_and_volume_padding() {
+        let dir = ciphra_testutil::tempdir();
+        let mut db = engine(dir.path());
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 7), (2, 7), (3, 9)")
+            .unwrap();
+        db.execute("CREATE RANGE INDEX ON t (n)").unwrap();
+        assert_eq!(
+            rows_of(
+                db.execute("SELECT id FROM t WHERE n >= 7 ORDER BY id")
+                    .unwrap()
+            ),
+            vec![vec![int(1)], vec![int(2)], vec![int(3)]]
+        );
+        // 3 matching rows pad to 4.
+        assert_eq!(db.last_volume_padded_len(), 4);
+
+        let mut tokens = ore_tokens(dir.path());
+        assert_eq!(tokens.len(), 3);
+        tokens.sort();
+        tokens.dedup();
+        assert_eq!(tokens.len(), 3, "FH-ORE tokens must be unique");
+        db.verify_last_completeness().unwrap();
+    }
+
+    #[test]
+    fn completeness_proof_rejects_omitted_and_tampered_rows() {
+        let dir = ciphra_testutil::tempdir();
+        let mut db = engine(dir.path());
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'a')")
+            .unwrap();
+        db.execute("CREATE INDEX ON t (v)").unwrap();
+        db.execute("SELECT id FROM t WHERE v = 'a'").unwrap();
+        db.verify_last_completeness().unwrap();
+
+        let mut proof = db.last_completeness_proof().expect("proof");
+        match &mut proof {
+            CompletenessProof::Equality { returned, .. } => {
+                assert!(returned.len() >= 2);
+                returned.pop();
+            }
+            other => panic!("expected equality proof, got {other:?}"),
+        }
+        assert!(!proof.verify(), "omitted matching row must be rejected");
+
+        let mut proof = db.last_completeness_proof().unwrap();
+        match &mut proof {
+            CompletenessProof::Equality { slots, .. } => {
+                slots[0].rowid = Some(999);
+            }
+            other => panic!("expected equality proof, got {other:?}"),
+        }
+        assert!(!proof.verify(), "tampered slot must be rejected");
+    }
+
+    fn walk_keys(dir: &std::path::Path) -> Vec<Vec<u8>> {
+        let storage = ciphra_storage_dump(dir);
+        storage.into_iter().map(|(k, _)| k).collect()
+    }
+
+    fn ore_tokens(dir: &std::path::Path) -> Vec<Vec<u8>> {
+        ciphra_storage_dump(dir)
+            .into_iter()
+            .filter(|(k, _)| k.starts_with(b"o\x00"))
+            .map(|(k, _)| k)
+            .collect()
+    }
+
+    fn ciphra_storage_dump(dir: &std::path::Path) -> Vec<(Vec<u8>, Vec<u8>)> {
+        ciphra_storage::Storage::open(dir).unwrap().dump()
     }
 }

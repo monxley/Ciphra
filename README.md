@@ -55,17 +55,17 @@ rather than add-ons.
   inside the transaction, then flushed as a single WAL batch on `COMMIT`
   (so a crash leaves all-or-nothing) or discarded on `ROLLBACK`.
 - **`PRIMARY KEY`** with uniqueness and non-NULL enforcement, backed by
-  an encrypted equality index: `WHERE pk = x` is a point lookup, not a
-  scan — and the index stores only keyed tags of values, never values.
+  a forward-private SSE equality index: `WHERE pk = x` is a point
+  lookup, not a scan — and the index stores only keyed labels, never
+  values.
 - **Range queries over encrypted data** (`CREATE RANGE INDEX ON t
-  (col)`): a sorted value list sealed inside a single ciphertext —
-  unlike OPE/ORE, the disk learns nothing about order or equality, only
-  the blob's size. `WHERE amount >= x` decrypts one blob and fetches
-  only matching rows.
+  (col)`): a sorted value list sealed inside a single ciphertext, plus
+  frequency-hiding ORE tokens so equal values never share a ciphertext.
+  `WHERE amount >= x` fetches only matching rows.
 - **Secondary indexes** (`CREATE INDEX ON t (col)` / `DROP INDEX`):
-  the same value-tag construction, non-unique, backfilled on creation
-  and maintained by every INSERT/UPDATE/DELETE. Opt-in per column, with
-  a documented leakage profile (equality repetitions only).
+  the same forward-private SSE construction, non-unique, backfilled on
+  creation and maintained by every INSERT/UPDATE/DELETE. Opt-in per
+  column. Legacy deterministic tags remain readable for older databases.
 - **Durable storage engine**: checksummed write-ahead log with crash
   recovery (torn writes are detected via CRC-32 and truncated) and log
   compaction.
@@ -124,6 +124,25 @@ rather than add-ons.
 - **Sealed backup/restore**: `--backup file` exports one
   self-contained encrypted snapshot (audit chain included);
   `--restore file` verifies the passphrase and the chain before use.
+- **Forward-private equality indexes**: `CREATE INDEX` / `PRIMARY KEY`
+  lookups use dynamic SSE with a keyed BLAKE3 label per insert, so a
+  newly written row cannot be linked to a past equality query. Legacy
+  deterministic tags remain readable for databases written before this
+  format.
+- **Frequency-hiding range tokens**: `CREATE RANGE INDEX` still keeps
+  the sealed sorted blob and additionally publishes FH-ORE tokens
+  (equal-frequency buckets, randomized order tokens) so equal values
+  never share a ciphertext. Query result batches are padded to the
+  next power of two; dummy ciphertexts are stripped client-side.
+- **Authenticated query completeness**: every SELECT can emit a Merkle
+  proof that the returned match set is complete — omitted or tampered
+  rows fail verification.
+- **PostgreSQL wire protocol**: `ciphra serve --pgwire 127.0.0.1:5432`
+  speaks core protocol v3 so `psql` and Postgres drivers can talk to a
+  local, key-holding Ciphra process.
+- **Ciphertext-only backup**: `ciphra backup` / `ciphra restore` copy
+  sealed WAL bytes without the passphrase on the backup runner.
+  Incremental backups export only WAL bytes after the previous cursor.
 - **Light MySQL migration**: `ciphra --import-mysql dump.sql` translates
   a `mysqldump` file into Ciphra — mapping MySQL types to `INT`/`REAL`/
   `TEXT`, stripping backticks and engine/charset clauses, turning
@@ -224,7 +243,25 @@ CIPHRA_PASSPHRASE='old' CIPHRA_NEW_PASSPHRASE='new' \
 
 # Restore it (verifies the passphrase and the audit chain first):
 ./target/release/ciphra --data ./restored --restore mydb.ciphra
+
+# Ciphertext-only backup: the runner never needs the passphrase.
+./target/release/ciphra backup --data ./mydb --out mydb.ctxt
+./target/release/ciphra backup --data ./mydb --out mydb.incr --incremental
+./target/release/ciphra restore --in mydb.ctxt --data ./copied
 ```
+
+### PostgreSQL wire protocol
+
+```sh
+export CIPHRA_PASSPHRASE='correct horse battery staple'
+./target/release/ciphra serve --pgwire 127.0.0.1:5432 --data ./mydb
+# in another shell:
+psql -h 127.0.0.1 -p 5432 -U ciphra -d ciphra
+```
+
+The pgwire listener is a local key-holding front-end: SQL is executed
+by the engine in this process. The blind `ciphra-server` remains
+keyless and does not speak SQL.
 
 ### Migrate from MySQL
 

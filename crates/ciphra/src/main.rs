@@ -1,6 +1,10 @@
 //! The `ciphra` command-line interface and REPL.
 
+mod backup;
+mod pgwire;
+
 use std::io::{BufRead, IsTerminal, Write};
+use std::net::TcpListener;
 use std::process::ExitCode;
 
 use ciphra_engine::{DataType, Engine, KdfParams, QueryResult, Value};
@@ -21,6 +25,17 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<ExitCode, String> {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().map(String::as_str) == Some("serve") {
+        return run_serve(&raw[1..]);
+    }
+    if raw.first().map(String::as_str) == Some("backup") {
+        return run_ciphertext_backup(&raw[1..]);
+    }
+    if raw.first().map(String::as_str) == Some("restore") {
+        return run_ciphertext_restore(&raw[1..]);
+    }
+
     let mut data_dir = DEFAULT_DATA_DIR.to_string();
     let mut execute: Vec<String> = Vec::new();
     let mut rotate = false;
@@ -221,6 +236,14 @@ OPTIONS:
     -h, --help           Show this help
     -V, --version        Show version
 
+SUBCOMMANDS:
+    serve --pgwire <ADDR> [--data <DIR>]
+                         Local PostgreSQL wire-protocol listener
+    backup --out <FILE> [--data <DIR>] [--incremental]
+                         Ciphertext-only WAL export (no passphrase)
+    restore --in <FILE> --data <DIR>
+                         Ciphertext-only WAL import (no passphrase)
+
 ENVIRONMENT:
     {PASSPHRASE_ENV}       Passphrase the master key is derived from
     {NEW_PASSPHRASE_ENV}   New passphrase for --rotate-passphrase
@@ -235,6 +258,114 @@ REPL COMMANDS:
     .help                Show SQL help
     .exit                Quit"
     );
+}
+
+fn passphrase_from_env() -> String {
+    match std::env::var(PASSPHRASE_ENV) {
+        Ok(p) if !p.is_empty() => p,
+        _ => {
+            eprintln!(
+                "warning: {PASSPHRASE_ENV} is not set; using an INSECURE development passphrase"
+            );
+            DEV_PASSPHRASE.to_string()
+        }
+    }
+}
+
+fn run_serve(args: &[String]) -> Result<ExitCode, String> {
+    let mut data_dir = DEFAULT_DATA_DIR.to_string();
+    let mut pgwire: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data" | "-d" => {
+                i += 1;
+                data_dir = args
+                    .get(i)
+                    .cloned()
+                    .ok_or("--data requires a directory argument")?;
+            }
+            "--pgwire" => {
+                i += 1;
+                pgwire = Some(args.get(i).cloned().ok_or("--pgwire requires host:port")?);
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(ExitCode::SUCCESS);
+            }
+            other => return Err(format!("unknown serve argument: {other}")),
+        }
+        i += 1;
+    }
+    let addr = pgwire.ok_or("ciphra serve requires --pgwire host:port")?;
+    let engine = Engine::open(&data_dir, &passphrase_from_env()).map_err(|e| e.to_string())?;
+    let listener = TcpListener::bind(&addr).map_err(|e| format!("cannot bind {addr}: {e}"))?;
+    eprintln!("ciphra pgwire listening on {addr}");
+    pgwire::serve(listener, engine).map_err(|e| e.to_string())?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_ciphertext_backup(args: &[String]) -> Result<ExitCode, String> {
+    let mut data_dir = DEFAULT_DATA_DIR.to_string();
+    let mut out: Option<String> = None;
+    let mut incremental = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data" | "-d" => {
+                i += 1;
+                data_dir = args
+                    .get(i)
+                    .cloned()
+                    .ok_or("--data requires a directory argument")?;
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out = Some(args.get(i).cloned().ok_or("--out requires a file")?);
+            }
+            "--incremental" => incremental = true,
+            other => return Err(format!("unknown backup argument: {other}")),
+        }
+        i += 1;
+    }
+    let out = out.ok_or("ciphra backup requires --out <FILE>")?;
+    backup::backup_ciphertext(
+        std::path::Path::new(&data_dir),
+        std::path::Path::new(&out),
+        incremental,
+    )?;
+    println!("ciphertext backup written to {out}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_ciphertext_restore(args: &[String]) -> Result<ExitCode, String> {
+    let mut data_dir = DEFAULT_DATA_DIR.to_string();
+    let mut input: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data" | "-d" => {
+                i += 1;
+                data_dir = args
+                    .get(i)
+                    .cloned()
+                    .ok_or("--data requires a directory argument")?;
+            }
+            "--in" | "-i" => {
+                i += 1;
+                input = Some(args.get(i).cloned().ok_or("--in requires a file")?);
+            }
+            other => return Err(format!("unknown restore argument: {other}")),
+        }
+        i += 1;
+    }
+    let input = input.ok_or("ciphra restore requires --in <FILE>")?;
+    backup::restore_ciphertext(
+        std::path::Path::new(&input),
+        std::path::Path::new(&data_dir),
+    )?;
+    println!("ciphertext backup restored into {data_dir}");
+    Ok(ExitCode::SUCCESS)
 }
 
 fn parse_key(hex_key: &str) -> Result<[u8; 32], String> {

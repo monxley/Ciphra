@@ -110,9 +110,9 @@ a 1.0 release blocker, not a code task._
 
 ## Non-goals (v0–v2)
 
-- MySQL/Postgres wire compatibility — only viable as a local key-holding
-  front-end (the blind server has no keys and cannot execute queries);
-  not yet built
+- Postgres wire compatibility on the *blind* server — the keyless
+  storage process cannot execute SQL. A local key-holding
+  `ciphra serve --pgwire` front-end is implemented.
 - *Distributed* transactions (cross-node 2PC/consensus) — does not fit
   the single-writer + log-shipping model. Local `BEGIN`/`COMMIT`/
   `ROLLBACK` transactions are implemented (Phase 1); distributed commit

@@ -118,7 +118,12 @@ pub(crate) fn argon2id_full(
         }
     }
     let mut final_bytes = [0u8; 1024];
-    for (chunk, word) in final_bytes.chunks_exact_mut(8).zip(final_block) {
+    for (chunk, word) in final_bytes
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(final_block)
+    {
         chunk.copy_from_slice(&word.to_le_bytes());
     }
     h_prime(out, &final_bytes);
@@ -327,8 +332,8 @@ fn h_prime(out: &mut [u8], input: &[u8]) {
 
 fn block_from_bytes(bytes: &[u8; 1024]) -> Block {
     let mut block = [0u64; BLOCK_WORDS];
-    for (word, chunk) in block.iter_mut().zip(bytes.chunks_exact(8)) {
-        *word = u64::from_le_bytes(chunk.try_into().unwrap());
+    for (word, chunk) in block.iter_mut().zip(bytes.as_chunks::<8>().0) {
+        *word = u64::from_le_bytes(*chunk);
     }
     block
 }
