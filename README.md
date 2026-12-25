@@ -1,3 +1,5 @@
+[Русский](README.ru.md)
+
 # Ciphra
 
 **An encrypted-by-default SQL database, written from scratch in Rust.**
@@ -80,9 +82,10 @@ rather than add-ons.
   (HMAC under a master-derived key); the real name lives only inside
   the sealed catalog record.
 - **Zero third-party dependencies.** The entire engine — including
-  SHA-256, HMAC, HKDF, PBKDF2, ChaCha20, Poly1305, BLAKE2b, Argon2id,
-  SHA-3/SHAKE, X25519, ML-KEM-768 and ML-DSA-65 — is implemented in this
-  repository and verified against official RFC/NIST/FIPS test vectors.
+  SHA-256, HMAC, HKDF, PBKDF2, ChaCha20, Poly1305, BLAKE2b, BLAKE3,
+  Argon2id, SHA-3/SHAKE, X25519, ML-KEM-768 and ML-DSA-65 — is
+  implemented in this repository and verified against official
+  RFC/NIST/FIPS test vectors.
   The supply chain is: the Rust standard library, and this repo.
 - **Vector search over encrypted embeddings**: `VECTOR(dim)` columns
   and `ORDER BY emb NEAREST TO [0.1, ...] LIMIT k` — exact cosine
@@ -124,25 +127,29 @@ rather than add-ons.
 - **Sealed backup/restore**: `--backup file` exports one
   self-contained encrypted snapshot (audit chain included);
   `--restore file` verifies the passphrase and the chain before use.
-- **Forward-private equality indexes**: `CREATE INDEX` / `PRIMARY KEY`
-  lookups use dynamic SSE with a keyed BLAKE3 label per insert, so a
-  newly written row cannot be linked to a past equality query. Legacy
-  deterministic tags remain readable for databases written before this
-  format.
-- **Frequency-hiding range tokens**: `CREATE RANGE INDEX` still keeps
-  the sealed sorted blob and additionally publishes FH-ORE tokens
-  (equal-frequency buckets, randomized order tokens) so equal values
-  never share a ciphertext. Query result batches are padded to the
-  next power of two; dummy ciphertexts are stripped client-side.
-- **Authenticated query completeness**: every SELECT can emit a Merkle
-  proof that the returned match set is complete — omitted or tampered
-  rows fail verification.
+- **Forward-private dynamic SSE**: `CREATE INDEX` / `PRIMARY KEY`
+  lookups use keyed BLAKE3 labels derived from a per-keyword counter,
+  so a newly written row cannot be linked to a past equality query.
+  Legacy deterministic tags remain readable for databases written
+  before this format.
+- **Frequency-hiding ORE and `2^k` volume-hiding padding**:
+  `CREATE RANGE INDEX` still keeps the sealed sorted blob and
+  additionally publishes FH-ORE tokens (equal-frequency buckets,
+  randomized order tokens) so equal values never share a ciphertext.
+  Query result batches are padded to the next power of two; dummy
+  ciphertexts are stripped by the key holder after opening.
+- **Authenticated query completeness**: every `SELECT` records a Merkle
+  proof that the returned match set is complete. Verification rejects
+  a proof that omits a matching row or includes a tampered one.
 - **PostgreSQL wire protocol**: `ciphra serve --pgwire 127.0.0.1:5432`
   speaks core protocol v3 so `psql` and Postgres drivers can talk to a
   local, key-holding Ciphra process.
 - **Ciphertext-only backup**: `ciphra backup` / `ciphra restore` copy
-  sealed WAL bytes without the passphrase on the backup runner.
-  Incremental backups export only WAL bytes after the previous cursor.
+  the sealed WAL (`ciphra.wal`) of Ciphra's storage engine without the
+  passphrase on the backup runner. A full backup copies the current
+  WAL; an incremental backup exports only the WAL bytes written after
+  the previous cursor. Opening the restored database still needs the
+  passphrase.
 - **Light MySQL migration**: `ciphra --import-mysql dump.sql` translates
   a `mysqldump` file into Ciphra — mapping MySQL types to `INT`/`REAL`/
   `TEXT`, stripping backticks and engine/charset clauses, turning
@@ -221,8 +228,8 @@ CREATE TABLE t (id INT PRIMARY KEY, email TEXT ENCRYPTED);
 CREATE INDEX ON t (email);            -- opt-in equality index
 SELECT * FROM t WHERE email = 'a@b.c';
 
--- Range queries over a sealed sorted blob (leaks neither order nor
--- equality to disk — only the blob's size):
+-- Range queries over a sealed sorted blob plus frequency-hiding ORE
+-- tokens, so equal values never share a token:
 CREATE RANGE INDEX ON t (id);
 SELECT * FROM t WHERE id >= 100 AND id < 200;
 
