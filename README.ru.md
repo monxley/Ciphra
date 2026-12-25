@@ -444,6 +444,160 @@ Ciphra разрабатывается открыто и без сторонни�
 - **BTC** — `bc1qlakzxqgaahuqf7newzfc4dfnhk4knnm4pht6q3`
 - **ETH** — `0x6be4c971f7c7e765ab92a9f1eed4098ffdf77805`
 
+## Реальные примеры использования
+
+Снято с локальной сборки этой ревизии. Парольная фраза — заглушка, она читается только из окружения.
+
+### 1. Зашифрованная таблица, поиск через forward-private SSE и диапазонный запрос FH-ORE
+
+```sh
+export CIPHRA_PASSPHRASE='<YOUR_PASSPHRASE>'
+
+./target/release/ciphra --data ./mydb -e "
+CREATE TABLE orders (id INT PRIMARY KEY, customer TEXT, amount INT, card TEXT ENCRYPTED);
+CREATE INDEX ON orders (customer);
+CREATE RANGE INDEX ON orders (amount);
+INSERT INTO orders VALUES
+  (1, 'alice', 120, '4111-0000-0000-0001'),
+  (2, 'bob', 80, '4111-0000-0000-0002'),
+  (3, 'alice', 240, '4111-0000-0000-0003'),
+  (4, 'carol', 310, '4111-0000-0000-0004'),
+  (5, 'alice', 45, '4111-0000-0000-0005');"
+```
+
+```text
+created table orders
+created index on orders (customer)
+created range index on orders (amount)
+inserted 5 rows
+```
+
+Поиск по равенству через forward-private SSE-индекс и диапазонный запрос через запечатанный range-индекс с токенами FH-ORE:
+
+```sh
+./target/release/ciphra --data ./mydb -e "SELECT id, customer, amount FROM orders WHERE customer = 'alice';"
+```
+
+```text
++----+----------+--------+
+| id | customer | amount |
++----+----------+--------+
+| 1  | alice    | 120    |
+| 3  | alice    | 240    |
+| 5  | alice    | 45     |
++----+----------+--------+
+3 rows
+```
+
+```sh
+./target/release/ciphra --data ./mydb -e "SELECT id, amount FROM orders WHERE amount >= 100 AND amount < 300;"
+```
+
+```text
++----+--------+
+| id | amount |
++----+--------+
+| 1  | 120    |
+| 3  | 240    |
++----+--------+
+2 rows
+```
+
+`EXPLAIN` показывает, какой зашифрованный индекс обслужил каждый запрос:
+
+```sh
+./target/release/ciphra --data ./mydb -e "EXPLAIN SELECT id FROM orders WHERE customer = 'alice'; EXPLAIN SELECT id, amount FROM orders WHERE amount >= 100 AND amount < 300;"
+```
+
+```text
++---------------------------------------------------+
+| plan                                              |
++---------------------------------------------------+
+| SELECT: secondary index lookup on orders.customer |
+| filter: customer = 'alice'                        |
++---------------------------------------------------+
+2 rows
++-------------------------------------------------------+
+| plan                                                  |
++-------------------------------------------------------+
+| SELECT: sealed range-index scan on orders.amount (>=) |
+| filter: (amount >= 100 AND amount < 300)              |
++-------------------------------------------------------+
+2 rows
+```
+
+Каждый `SELECT` также записывает внутри движка Merkle-доказательство полноты: для равенства оно покрывает все SSE-слоты ключевого слова (живое попадание или явный промах), для диапазона — совпавший отрезок плюс двух граничных соседей. Движок проверяет это доказательство методом `verify_last_completeness()`; в CLI и REPL отдельной команды для этого нет. На диске в `./mydb` лежит только `ciphra.wal`, и поиск строки `alice` там ничего не находит.
+
+### 2. Отдать ту же базу в psql
+
+```sh
+export CIPHRA_PASSPHRASE='<YOUR_PASSPHRASE>'
+./target/release/ciphra serve --pgwire 127.0.0.1:5432 --data ./mydb
+# ciphra pgwire listening on 127.0.0.1:5432
+```
+
+В другом шелле:
+
+```sh
+psql -h 127.0.0.1 -p 5432 -U ciphra -d ciphra \
+  -c "SELECT id, customer, amount FROM orders WHERE customer = 'alice';" \
+  -c "SELECT id, amount FROM orders WHERE amount >= 100 AND amount < 300;"
+```
+
+```text
+ id | customer | amount
+----+----------+--------
+  1 | alice    |    120
+  3 | alice    |    240
+  5 | alice    |     45
+(3 rows)
+
+ id | amount
+----+--------
+  1 |    120
+  3 |    240
+(2 rows)
+```
+
+### 3. Резервная копия и восстановление только из шифротекста
+
+Процессу резервного копирования парольная фраза не нужна:
+
+```sh
+unset CIPHRA_PASSPHRASE
+./target/release/ciphra backup --data ./mydb --out mydb.ctxt
+# ciphertext backup written to mydb.ctxt
+
+./target/release/ciphra restore --in mydb.ctxt --data ./copied
+# ciphertext backup restored into ./copied
+```
+
+`./copied/ciphra.wal` побайтно совпадает с `./mydb/ciphra.wal`. Чтобы открыть копию, парольная фраза всё равно нужна:
+
+```sh
+export CIPHRA_PASSPHRASE='<YOUR_PASSPHRASE>'
+./target/release/ciphra --data ./copied -e "SELECT count(*) FROM orders;"
+```
+
+```text
++----------+
+| COUNT(*) |
++----------+
+| 5        |
++----------+
+1 row
+```
+
+Инкрементальная копия выгружает только байты WAL, записанные после предыдущего курсора:
+
+```sh
+./target/release/ciphra --data ./mydb -e "INSERT INTO orders VALUES (6, 'dave', 500, '4111-0000-0000-0006');"
+unset CIPHRA_PASSPHRASE
+./target/release/ciphra backup --data ./mydb --out mydb.incr --incremental
+# ciphertext backup written to mydb.incr
+```
+
+
 ## Лицензия
 
 [Apache-2.0](LICENSE)
